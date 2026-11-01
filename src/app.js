@@ -49,6 +49,15 @@
   let ragText = 0;
   let ragEnabled = false;
   let chatHistory = [];   // client-owned chat thread; server is stateless
+  // Live-bubble state. Tokens patch ONE node via requestAnimationFrame
+  // instead of rebuilding the transcript: a full innerHTML rebuild per token
+  // re-escaped every past message and re-emitted every tool result, which
+  // made a long thread cost O(transcript) per token and snapped open
+  // <details> shut on every keystroke of output.
+  let liveText = '';
+  let liveReasoning = '';
+  let liveFrame = 0;
+  let stickToBottom = true;
 
   // One mode: chat with pinned files, RAG, and the Agent toggle covers
   // everything the old Write/Review modes did (rusty-streamer's approach,
@@ -967,17 +976,44 @@
       if (m.role === 'assistant' && m.tool_calls) {
         body = renderCallChips(m.tool_calls) + body;
       }
+      if (m.role === 'assistant' && m.reasoning) {
+        body = renderThinking(m.reasoning, false) + body;
+      }
       html += `<div class="chat-msg chat-${m.role}"><div class="chat-role">${m.role}</div><div class="chat-body">${body}</div></div>`;
     }
     if (streaming != null) {
       const chips = liveToolChips.map((c) =>
         `<div class="tool-chip ${c.ok ? 'tool-ok' : 'tool-fail'}">🔧 ${esc(c.summary)} → ${esc(c.status)}</div>`
       ).join('');
-      html += `<div class="chat-msg chat-assistant"><div class="chat-role">assistant</div><div class="chat-body streaming-cursor">${chips}${renderReview(streaming)}</div></div>`;
+      html += `<div class="chat-msg chat-assistant"><div class="chat-role">assistant</div><div class="chat-body streaming-cursor">${chips}${renderThinking(liveReasoning, true)}${renderReview(streaming)}</div></div>`;
     }
     html += '</div>';
     output.innerHTML = html;
-    output.scrollTop = output.scrollHeight;
+    if (stickToBottom) output.scrollTop = output.scrollHeight;
+  }
+
+  // Collapsible reasoning block. Open while streaming so the user sees the
+  // model working; collapsed once stored, so a long think does not bury the
+  // answer. Empty reasoning renders nothing.
+  function renderThinking(text, open) {
+    if (!text) return '';
+    return `<details class="thinking"${open ? ' open' : ''}><summary>thinking</summary><pre>${esc(text)}</pre></details>`;
+  }
+
+  // Patch only the live assistant bubble; coalesce bursts into one frame.
+  function scheduleLive() {
+    if (liveFrame) return;
+    liveFrame = requestAnimationFrame(() => {
+      liveFrame = 0;
+      const output = $('#output');
+      const body = output.querySelector('.chat-body.streaming-cursor');
+      if (!body) { renderChat(liveText); return; }
+      const chips = liveToolChips.map((c) =>
+        `<div class="tool-chip ${c.ok ? 'tool-ok' : 'tool-fail'}">🔧 ${esc(c.summary)} → ${esc(c.status)}</div>`
+      ).join('');
+      body.innerHTML = chips + renderThinking(liveReasoning, true) + renderReview(liveText);
+      if (stickToBottom) output.scrollTop = output.scrollHeight;
+    });
   }
 
   // Minimal SSE frame reader shared by the chat pipeline. onEvent may return
@@ -1032,6 +1068,9 @@
     // synthesized push below is then a duplicate and must not fire.
     let historyFinal = false;
     liveToolChips = [];
+    liveText = '';
+    liveReasoning = '';
+    stickToBottom = true;
     const genStart = Date.now();
 
     try {
@@ -1065,7 +1104,7 @@
           const parts = [];
           if (ci.rag_chunks) parts.push(`<span class="ctx-rag">${ci.rag_chunks} RAG</span>`);
           if (ci.turns_kept != null && ci.turns_total != null && ci.turns_kept < ci.turns_total) {
-            parts.push(`<span class="ctx-dropped">${ci.turns_total - ci.turns_kept} older turns trimmed</span>`);
+            parts.push(`<span class="ctx-dropped">${ci.groups_evicted || (ci.turns_total - ci.turns_kept)} older exchange(s) condensed</span>`);
           }
           if (ci.remaining_tokens != null) parts.push(`${formatTokens(ci.remaining_tokens)} left for reply`);
           if (parts.length) {
@@ -1074,20 +1113,31 @@
           }
           return;
         }
+        if (data.reasoning) {
+          liveReasoning += data.reasoning;
+          tokenCount++;
+          scheduleLive();
+        }
         if (data.token) {
           assistantText += data.token;
+          liveText = assistantText;
           tokenCount++;
-          renderChat(assistantText);
+          scheduleLive();
         }
         // Agentic events. `history` messages are stored VERBATIM and resent
         // whole next turn — the server's tool round-trip depends on it.
         if (data.history) {
+          if (data.history.role === 'assistant' && liveReasoning) {
+            data.history.reasoning = liveReasoning;
+          }
           chatHistory.push(data.history);
           if (data.history.role === 'assistant') {
+            liveReasoning = '';
             if (data.history.tool_calls) {
               // Round boundary: this round's text is stored; the next round's
               // stream starts a fresh bubble.
               assistantText = '';
+              liveText = '';
               renderChat('');
             } else {
               historyFinal = true;
@@ -1096,7 +1146,7 @@
         }
         if (data.tool) {
           liveToolChips.push(data.tool);
-          renderChat(assistantText);
+          scheduleLive();
         }
         if (data.notice) {
           ctxInfo.innerHTML += `${ctxInfo.innerHTML ? ' · ' : ''}<span class="ctx-dropped">${esc(data.notice)}</span>`;
@@ -1114,13 +1164,15 @@
 
       // Abort fallback only: when the final `history` event stored the
       // answer, pushing the accumulated stream again would duplicate it.
-      if (assistantText && !historyFinal) chatHistory.push({ role: 'assistant', content: assistantText });
+      if (assistantText && !historyFinal) chatHistory.push({ role: 'assistant', content: assistantText, reasoning: liveReasoning || undefined });
       liveToolChips = [];
+      liveReasoning = '';
       renderChat(null);
     } catch (e) {
       if (e.name === 'AbortError') {
-        if (assistantText && !historyFinal) chatHistory.push({ role: 'assistant', content: assistantText });
+        if (assistantText && !historyFinal) chatHistory.push({ role: 'assistant', content: assistantText, reasoning: liveReasoning || undefined });
         liveToolChips = [];
+        liveReasoning = '';
         renderChat(null);
         const secs = ((Date.now() - genStart) / 1000).toFixed(1);
         statsEl.textContent = `${tokenCount} tok · ${secs}s · stopped`;
@@ -1188,6 +1240,12 @@
       .replace(/>/g, '&gt;')
       .replace(/"/g, '&quot;');
   }
+
+  // Auto-scroll follows output only while the user is at the bottom.
+  $('#output').addEventListener('scroll', () => {
+    const o = $('#output');
+    stickToBottom = o.scrollHeight - o.scrollTop - o.clientHeight < 48;
+  });
 
   // ── Init ──
 

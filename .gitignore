@@ -2,3 +2,5 @@
 models/
 Cargo.lock
 data/
+tools/codebase_eval.py
+tools/smoke.py

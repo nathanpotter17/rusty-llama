@@ -26,8 +26,11 @@ const SNIFF_BYTES: usize = 8192;
 /// vendored dependency set outnumbers the source by orders of magnitude, and
 /// the model has no way to tell it is drowning — it just gets 200 hits in
 /// `target/` and concludes the symbol is everywhere.
-const SKIP_DIRS: &[&str] = &[
+pub(crate) const SKIP_DIRS: &[&str] = &[
     ".git", "node_modules", "target", "build", "dist", "out", "vendor",
+    // Vendored dependencies: vke-cpp keeps 3.3 GB of them in extern/, which
+    // would bury both grep results and the RAG index under someone else's code.
+    "extern", "external", "third_party", "thirdparty", "3rdparty", "deps",
     "__pycache__", ".venv", "venv", ".mypy_cache", ".pytest_cache", ".idea",
     ".vscode", ".cargo", ".next", ".nuxt", "coverage",
 ];
@@ -35,16 +38,36 @@ const SKIP_DIRS: &[&str] = &[
 /// Depth cap for the recursive walk. Deep enough for any real source tree,
 /// shallow enough that a symlink loop the filesystem did not catch terminates.
 const MAX_WALK_DEPTH: usize = 24;
+/// Files `regex_replace` will change in one call. A pattern that hits more is
+/// almost always broader than meant; the model is told to narrow it.
+const MAX_REPLACE_FILES: usize = 200;
+/// Files above this are skipped by `regex_replace`: generated or data files,
+/// never the source a refactor means.
+const MAX_REPLACE_FILE_BYTES: u64 = 4 << 20;
+/// Changes `regex_replace` echoes back so the model can check its own edit.
+const REPLACE_PREVIEW: usize = 8;
+/// Locations listed when a once-replace matches more than once.
+const AMBIGUOUS_LIST: usize = 12;
 
-/// Stateless. It held a set of files-already-read while `write_file` gated
-/// overwrites on having read the file first; that gate is gone (see
-/// `write_file`), and a safety mechanism nothing consults is worse than none,
-/// because it still reads like protection.
-pub struct FsTools;
+/// Holds only where `delete_file` puts what it removes. It once held a set of
+/// files-already-read while `write_file` gated overwrites on having read the
+/// file first; that gate is gone (see `write_file`), and a safety mechanism
+/// nothing consults is worse than none, because it still reads like
+/// protection.
+pub struct FsTools {
+    /// Deleted files are moved here, under a per-call timestamp, never
+    /// unlinked: the workspace may have no version control, and a model that
+    /// deletes the wrong file should cost a `mv`, not the file.
+    trash: PathBuf,
+}
 
 impl FsTools {
     pub fn new() -> Self {
-        Self
+        Self::with_trash(PathBuf::from("data").join("trash"))
+    }
+
+    pub fn with_trash(trash: PathBuf) -> Self {
+        Self { trash }
     }
 
     /// Dispatch one call. `root` is the workspace the UI selected (or the
@@ -58,6 +81,9 @@ impl FsTools {
             "list_dir" => list_dir(args, root),
             "glob_files" => glob_files(args, root),
             "grep_files" => grep_files(args, root),
+            "regex_replace" => regex_replace(args, root),
+            "move_file" => move_file(args, root),
+            "delete_file" => self.delete_file(args, root),
             other => ToolResult::err(format!("error: unknown tool '{other}'")),
         }
     }
@@ -277,6 +303,52 @@ impl FsTools {
                 ))
             }
             Err(e) => ToolResult::err(format!("error: {e}")),
+        }
+    }
+
+    /// Remove one file by moving it into the server's trash. Directories are
+    /// refused: a model that wants a tree gone deletes its files one by one,
+    /// which keeps every removal visible in the transcript.
+    fn delete_file(&self, args: &serde_json::Value, root: &Path) -> ToolResult {
+        let Some(raw) = arg_str(args, &["file_path", "path"]) else {
+            return ToolResult::err("error: delete_file needs `file_path` — the file to delete".into());
+        };
+        let path = match resolve(root, raw) {
+            Ok(p) => p,
+            Err(e) => return ToolResult::err(e),
+        };
+        if !path.exists() {
+            return ToolResult::err(format!("error: no such file: {}", rel_path(root, &path)));
+        }
+        if path.is_dir() {
+            return ToolResult::err(format!(
+                "error: {} is a directory — delete_file removes one file at a time. \
+                 list_dir it and delete the files you mean.",
+                rel_path(root, &path)
+            ));
+        }
+        let rel = rel_path(root, &path);
+        let lines = std::fs::read_to_string(&path).map(|c| c.lines().count()).ok();
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let dest = self.trash.join(stamp.to_string()).join(&rel);
+        if let Some(dir) = dest.parent() {
+            if let Err(e) = std::fs::create_dir_all(dir) {
+                return ToolResult::err(format!("error: cannot prepare the trash: {e}"));
+            }
+        }
+        // rename fails across filesystems; fall back to copy then remove.
+        let moved = std::fs::rename(&path, &dest).or_else(|_| {
+            std::fs::copy(&path, &dest).and_then(|_| std::fs::remove_file(&path))
+        });
+        match moved {
+            Ok(()) => ToolResult::ok(format!(
+                "deleted {rel}{} — a copy is kept in the server's trash",
+                lines.map_or(String::new(), |n| format!(" ({n} lines)"))
+            )),
+            Err(e) => ToolResult::err(format!("error: deleting {rel}: {e}")),
         }
     }
 }
@@ -717,6 +789,284 @@ fn grep_files(args: &serde_json::Value, root: &Path) -> ToolResult {
 
 // ── shared helpers ──
 
+/// Move or rename a file or directory inside the workspace. Never overwrites:
+/// a destination that exists is an error, the same rule write_file follows.
+fn move_file(args: &serde_json::Value, root: &Path) -> ToolResult {
+    let (Some(from_raw), Some(to_raw)) = (
+        arg_str(args, &["from", "source", "src", "old_path", "file_path", "path"]),
+        arg_str(args, &["to", "destination", "dest", "new_path"]),
+    ) else {
+        return ToolResult::err("error: move_file needs `from` and `to` — the current and new paths".into());
+    };
+    let from = match resolve(root, from_raw) {
+        Ok(p) => p,
+        Err(e) => return ToolResult::err(e),
+    };
+    let to = match resolve(root, to_raw) {
+        Ok(p) => p,
+        Err(e) => return ToolResult::err(e),
+    };
+    let real_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    if !from.exists() {
+        return ToolResult::err(format!("error: no such file or directory: {}", rel_path(root, &from)));
+    }
+    if from == real_root {
+        return ToolResult::err("error: move_file cannot move the workspace itself".into());
+    }
+    if to.exists() {
+        return ToolResult::err(format!(
+            "error: {} already exists — move_file never overwrites. Pick another name, \
+             or delete_file the destination first.",
+            rel_path(root, &to)
+        ));
+    }
+    if to.starts_with(&from) {
+        return ToolResult::err("error: cannot move a directory inside itself".into());
+    }
+    if let Some(dir) = to.parent() {
+        if let Err(e) = std::fs::create_dir_all(dir) {
+            return ToolResult::err(format!("error: cannot create {}: {e}", rel_path(root, dir)));
+        }
+    }
+    match std::fs::rename(&from, &to) {
+        Ok(()) => ToolResult::ok(format!("moved {} → {}", rel_path(root, &from), rel_path(root, &to))),
+        Err(e) => ToolResult::err(format!("error: moving {}: {e}", rel_path(root, &from))),
+    }
+}
+
+/// Regex find-and-replace over one file or a tree.
+///
+/// Two modes, the same contract as edit_file: by default the pattern must
+/// match EXACTLY ONCE across everything searched, and an ambiguous pattern is
+/// an error that lists where it matched; `all=true` replaces every match in
+/// every file. `literal=true` treats the pattern as plain text. `dry_run`
+/// previews without writing. Patterns are multi-line mode, so `^`/`$` anchor
+/// at line boundaries as they do in grep_files. Each changed file is written
+/// atomically and read back.
+fn regex_replace(args: &serde_json::Value, root: &Path) -> ToolResult {
+    let Some(pattern) = arg_str(args, &["pattern", "regex", "find", "search"]) else {
+        return ToolResult::err(
+            "error: regex_replace needs `pattern` (what to find) and `replacement` (what to put instead)".into(),
+        );
+    };
+    // Required, though it may be "": a missing replacement silently deleting
+    // every match is not a default anyone wants.
+    let Some(replacement) = arg_str(args, &["replacement", "replace", "with", "new"]) else {
+        return ToolResult::err(
+            "error: regex_replace needs `replacement` — pass \"\" to delete the matches".into(),
+        );
+    };
+    let literal = arg_bool(args, &["literal", "fixed_strings", "fixed"]).unwrap_or(false);
+    let ci = arg_bool(args, &["-i", "i", "case_insensitive", "ignore_case"]).unwrap_or(false);
+    let all = arg_bool(args, &["all", "replace_all", "global"]).unwrap_or(false);
+    let dry = arg_bool(args, &["dry_run", "preview"]).unwrap_or(false);
+
+    let target = match resolve(root, arg_str(args, &["path", "file_path", "dir"]).unwrap_or(".")) {
+        Ok(p) => p,
+        Err(e) => return ToolResult::err(e),
+    };
+    if !target.exists() {
+        return ToolResult::err(format!("error: no such path: {}", rel_path(root, &target)));
+    }
+    let glob_arg = arg_str(args, &["glob", "include"]);
+    let file_filter = match glob_arg {
+        Some(g) => match glob_regex(g) {
+            Ok(r) => Some(r),
+            Err(e) => return ToolResult::err(format!("error: bad glob `{g}`: {e}")),
+        },
+        None => None,
+    };
+
+    let source = if literal { regex::escape(pattern) } else { pattern.to_string() };
+    let re = match regex::RegexBuilder::new(&source)
+        .case_insensitive(ci)
+        .multi_line(true)
+        .size_limit(1 << 20)
+        .build()
+    {
+        Ok(r) => r,
+        Err(e) => {
+            return ToolResult::err(format!(
+                "error: `{pattern}` is not a valid regular expression: {e}{}",
+                if literal { "" } else { " — pass literal=true to search for the text as written" }
+            ))
+        }
+    };
+    if re.is_match("") {
+        return ToolResult::err(format!(
+            "error: `{pattern}` matches the empty string, so it would insert at every position. \
+             Make it match at least one character."
+        ));
+    }
+    let rep = if literal { replacement.replace('$', "$$") } else { brace_group_refs(replacement) };
+
+    // Collect candidate files.
+    let mut files: Vec<(PathBuf, String)> = Vec::new();
+    if target.is_file() {
+        files.push((target.clone(), rel_path(root, &target)));
+    } else {
+        walk(&target, 0, &mut |file, _| {
+            let rel = rel_path(root, file);
+            let name = file.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+            if let Some(f) = &file_filter {
+                if !f.is_match(&rel) && !f.is_match(&name) {
+                    return;
+                }
+            }
+            let big = file.metadata().map(|m| m.len() > MAX_REPLACE_FILE_BYTES).unwrap_or(true);
+            if !big && !is_binary(file) {
+                files.push((file.to_path_buf(), rel));
+            }
+        });
+        files.sort_by(|a, b| a.1.cmp(&b.1));
+    }
+
+    // Find every match.
+    struct Hit { rel: String, path: PathBuf, content: String, count: usize }
+    let mut hits: Vec<Hit> = Vec::new();
+    for (path, rel) in &files {
+        let Ok(content) = std::fs::read_to_string(path) else { continue };
+        let count = re.find_iter(&content).count();
+        if count > 0 {
+            hits.push(Hit { rel: rel.clone(), path: path.clone(), content, count });
+        }
+    }
+    let total: usize = hits.iter().map(|h| h.count).sum();
+    let scope = if target.is_file() {
+        rel_path(root, &target)
+    } else {
+        format!("{} files under {}", files.len(), rel_path(root, &target))
+    };
+    if total == 0 {
+        return ToolResult::err(format!(
+            "error: `{pattern}` matched nothing in {scope}. Check it with grep_files first{}.",
+            if glob_arg.is_some() { ", or drop the `glob` filter" } else { "" }
+        ));
+    }
+    let line_of = |content: &str, at: usize| content[..at].matches('\n').count() + 1;
+    if !all && total > 1 {
+        let mut where_ = String::new();
+        'outer: for h in &hits {
+            for m in re.find_iter(&h.content) {
+                if where_.lines().count() >= AMBIGUOUS_LIST { break 'outer; }
+                where_.push_str(&format!("  {}:{}\n", h.rel, line_of(&h.content, m.start())));
+            }
+        }
+        return ToolResult::err(format!(
+            "error: `{pattern}` matches {total} times in {} file(s). Without all=true it must \
+             match exactly once. Pass all=true to replace every match, or narrow the pattern \
+             or `path`. Matches:\n{where_}{}",
+            hits.len(),
+            if total > AMBIGUOUS_LIST { format!("  … and {} more\n", total - AMBIGUOUS_LIST) } else { String::new() }
+        ));
+    }
+    if hits.len() > MAX_REPLACE_FILES {
+        return ToolResult::err(format!(
+            "error: `{pattern}` matches in {} files, more than {MAX_REPLACE_FILES} — narrow `path` or `glob`.",
+            hits.len()
+        ));
+    }
+
+    // Preview: the first few changes as old → new, so the model can check
+    // that the replacement (and any $1 references) did what it meant.
+    let clip = |s: &str| -> String {
+        let one = s.replace('\n', "\\n");
+        if one.chars().count() > 100 { format!("{}…", one.chars().take(100).collect::<String>()) } else { one }
+    };
+    let mut preview = String::new();
+    let mut shown = 0usize;
+    'prev: for h in &hits {
+        for caps in re.captures_iter(&h.content) {
+            if shown >= REPLACE_PREVIEW { break 'prev; }
+            let m = caps.get(0).unwrap();
+            let mut new_text = String::new();
+            caps.expand(&rep, &mut new_text);
+            preview.push_str(&format!(
+                "  {}:{}: `{}` → `{}`\n",
+                h.rel, line_of(&h.content, m.start()), clip(m.as_str()), clip(&new_text)
+            ));
+            shown += 1;
+        }
+    }
+    if total > shown {
+        preview.push_str(&format!("  … and {} more\n", total - shown));
+    }
+    let per_file = || -> String {
+        let mut s = String::new();
+        for h in hits.iter().take(20) {
+            s.push_str(&format!("  {} ({})\n", h.rel, h.count));
+        }
+        if hits.len() > 20 { s.push_str(&format!("  … and {} more files\n", hits.len() - 20)); }
+        s
+    };
+
+    if dry {
+        return ToolResult::ok(cap_output(format!(
+            "dry run — would replace {total} match(es) in {} file(s), nothing written:\n{}changes:\n{preview}",
+            hits.len(), per_file()
+        )));
+    }
+
+    let mut written: Vec<String> = Vec::new();
+    for h in &hits {
+        let updated = if all {
+            re.replace_all(&h.content, rep.as_str()).into_owned()
+        } else {
+            re.replacen(&h.content, 1, rep.as_str()).into_owned()
+        };
+        if updated == h.content {
+            continue;
+        }
+        if let Err(e) = write_verified(&h.path, &updated) {
+            return ToolResult::err(format!(
+                "error: writing {}: {e}. {} other file(s) were already changed: {}",
+                h.rel, written.len(),
+                if written.is_empty() { "none".into() } else { written.join(", ") }
+            ));
+        }
+        written.push(h.rel.clone());
+    }
+    if written.is_empty() {
+        return ToolResult::err(format!(
+            "error: every match of `{pattern}` already equals its replacement — nothing changed."
+        ));
+    }
+    ToolResult::ok(cap_output(format!(
+        "replaced {total} match(es) in {} file(s):\n{}changes:\n{preview}",
+        written.len(), per_file()
+    )))
+}
+
+/// `$1abc` in the regex crate is the group named `1abc`, which does not exist
+/// and expands to nothing — the most common way a model's replacement
+/// silently eats text. Rewrite every numeric reference to the braced form.
+fn brace_group_refs(rep: &str) -> String {
+    let mut out = String::with_capacity(rep.len() + 8);
+    let mut chars = rep.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '$' {
+            out.push(c);
+            continue;
+        }
+        match chars.peek() {
+            Some('$') => {
+                chars.next();
+                out.push_str("$$");
+            }
+            Some(d) if d.is_ascii_digit() => {
+                let mut n = String::new();
+                while let Some(d) = chars.peek().filter(|d| d.is_ascii_digit()) {
+                    n.push(*d);
+                    chars.next();
+                }
+                out.push_str(&format!("${{{n}}}"));
+            }
+            _ => out.push('$'),
+        }
+    }
+    out
+}
+
 /// Resolve a model-supplied path against the workspace root and refuse
 /// anything outside it.
 ///
@@ -725,7 +1075,7 @@ fn grep_files(args: &serde_json::Value, root: &Path) -> ToolResult {
 /// actually stops `../../..`), then the deepest existing ancestor is
 /// canonicalised and the containment check is made against that — which is
 /// what stops a symlink pointing out of the tree.
-fn resolve(root: &Path, raw: &str) -> Result<PathBuf, String> {
+pub(crate) fn resolve(root: &Path, raw: &str) -> Result<PathBuf, String> {
     let raw = raw.trim();
     if raw.is_empty() {
         return Err("error: empty path".into());
@@ -793,7 +1143,7 @@ fn show(p: &Path) -> String {
 /// `show`. An absolute Windows path is ~120 characters of context per line,
 /// and worse, it is not the form the model should be writing into its next
 /// call: showing it `C:\…\ws\src\main.rs` teaches it to send that back.
-fn rel_path(root: &Path, p: &Path) -> String {
+pub(crate) fn rel_path(root: &Path, p: &Path) -> String {
     let real_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     let rel = p.strip_prefix(&real_root).unwrap_or(p);
     let s = rel.display().to_string().replace('\\', "/");
@@ -1091,5 +1441,148 @@ mod tests {
         assert!(r.ok, "{}", r.output);
         assert!(r.output.contains("10\tline10"), "{}", r.output);
         assert!(r.output.contains("continue with offset=15"), "{}", r.output);
+    }
+
+    // ── regex_replace / move_file / delete_file ──
+
+    fn seed(ws: &Ws) {
+        let w = |rel: &str, body: &str| {
+            let p = ws.root().join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, body).unwrap();
+        };
+        w("engine/rhi.h", "TextureHandle acquire_backbuffer(uint32_t* w) noexcept;\n");
+        w("engine/vk_frame.cpp", "// see acquire_backbuffer\nTextureHandle Device::acquire_backbuffer(uint32_t* w) noexcept {\n    return {};\n}\n");
+        w("engine/sched.cpp", "auto bb = device_.acquire_backbuffer(&w);\nauto other = acquire_backbuffer_count;\n");
+        w("notes.md", "acquire_backbuffer is documented here\n");
+    }
+    fn read(ws: &Ws, rel: &str) -> String {
+        std::fs::read_to_string(ws.root().join(rel)).unwrap()
+    }
+    fn fs() -> FsTools {
+        FsTools::with_trash(std::env::temp_dir().join(format!("rl_fs_trash_{}", std::process::id())))
+    }
+
+    #[test]
+    fn regex_replace_once_refuses_ambiguity_and_lists_matches() {
+        let ws = Ws::new("rr_ambig");
+        seed(&ws);
+        let r = fs().execute("regex_replace", &json!({"pattern": r"\bacquire_backbuffer\b", "replacement": "x"}), ws.root());
+        assert!(!r.ok);
+        assert!(r.output.contains("matches 5 times"), "{}", r.output);
+        assert!(r.output.contains("engine/rhi.h:1"), "{}", r.output);
+        // Nothing was written.
+        assert!(read(&ws, "engine/rhi.h").contains("acquire_backbuffer("));
+    }
+
+    #[test]
+    fn regex_replace_once_replaces_a_unique_match() {
+        let ws = Ws::new("rr_once");
+        seed(&ws);
+        let r = fs().execute("regex_replace", &json!({
+            "pattern": r"Device::acquire_backbuffer\(", "replacement": "Device::acquire_image(",
+            "path": "engine"}), ws.root());
+        assert!(r.ok, "{}", r.output);
+        assert!(read(&ws, "engine/vk_frame.cpp").contains("Device::acquire_image("));
+        assert!(read(&ws, "engine/vk_frame.cpp").contains("// see acquire_backbuffer"));
+        assert!(r.output.contains("engine/vk_frame.cpp:2"), "{}", r.output);
+    }
+
+    #[test]
+    fn regex_replace_all_renames_across_files_with_word_boundaries_and_glob() {
+        let ws = Ws::new("rr_all");
+        seed(&ws);
+        let r = fs().execute("regex_replace", &json!({
+            "pattern": r"\bacquire_backbuffer\b", "replacement": "acquire_backbuffer_image",
+            "glob": "*.{h,cpp}", "all": true}), ws.root());
+        assert!(r.ok, "{}", r.output);
+        assert!(r.output.contains("replaced 4 match(es) in 3 file(s)"), "{}", r.output);
+        assert!(read(&ws, "engine/sched.cpp").contains("device_.acquire_backbuffer_image(&w)"));
+        // \b kept the longer identifier intact, and the glob kept notes.md out.
+        assert!(read(&ws, "engine/sched.cpp").contains("acquire_backbuffer_count"));
+        assert!(read(&ws, "notes.md").starts_with("acquire_backbuffer is"));
+    }
+
+    #[test]
+    fn regex_replace_dry_run_writes_nothing_and_previews() {
+        let ws = Ws::new("rr_dry");
+        seed(&ws);
+        let r = fs().execute("regex_replace", &json!({
+            "pattern": r"\bacquire_backbuffer\b", "replacement": "abi", "all": true, "dry_run": true}), ws.root());
+        assert!(r.ok, "{}", r.output);
+        assert!(r.output.starts_with("dry run"), "{}", r.output);
+        assert!(r.output.contains("`acquire_backbuffer` → `abi`"), "{}", r.output);
+        assert!(!read(&ws, "engine/rhi.h").contains("abi"));
+    }
+
+    #[test]
+    fn regex_replace_capture_groups_and_literal_mode() {
+        let ws = Ws::new("rr_caps");
+        std::fs::write(ws.root().join("a.cpp"), "int f(int a, int b);\nprice = $5 (a+b)\n").unwrap();
+        // $1x would be the group named "1x" in the regex crate; braced here.
+        let r = fs().execute("regex_replace", &json!({
+            "pattern": r"int f\((\w+) (\w+), (\w+) (\w+)\)", "replacement": "int f($3 $4x, $1 $2x)", "path": "a.cpp"}), ws.root());
+        assert!(r.ok, "{}", r.output);
+        assert!(read(&ws, "a.cpp").contains("int f(int bx, int ax)"), "{}", read(&ws, "a.cpp"));
+        // Literal: metacharacters in both pattern and replacement are plain text.
+        let r = fs().execute("regex_replace", &json!({
+            "pattern": "$5 (a+b)", "replacement": "$6 (a+c)", "literal": true, "path": "a.cpp"}), ws.root());
+        assert!(r.ok, "{}", r.output);
+        assert!(read(&ws, "a.cpp").contains("price = $6 (a+c)"), "{}", read(&ws, "a.cpp"));
+    }
+
+    #[test]
+    fn regex_replace_rejects_bad_input_cleanly() {
+        let ws = Ws::new("rr_bad");
+        seed(&ws);
+        let t = fs();
+        let bad = t.execute("regex_replace", &json!({"pattern": "foo(", "replacement": "x"}), ws.root());
+        assert!(!bad.ok && bad.output.contains("not a valid regular expression") && bad.output.contains("literal=true"));
+        let empty = t.execute("regex_replace", &json!({"pattern": "x*", "replacement": "y"}), ws.root());
+        assert!(!empty.ok && empty.output.contains("empty string"), "{}", empty.output);
+        let none = t.execute("regex_replace", &json!({"pattern": "zzz_nothing", "replacement": "y"}), ws.root());
+        assert!(!none.ok && none.output.contains("matched nothing"), "{}", none.output);
+        let norep = t.execute("regex_replace", &json!({"pattern": "acquire"}), ws.root());
+        assert!(!norep.ok && norep.output.contains("needs `replacement`"), "{}", norep.output);
+        let escape = t.execute("regex_replace", &json!({"pattern": "a", "replacement": "b", "path": "../../etc"}), ws.root());
+        assert!(!escape.ok && escape.output.contains("outside the workspace"), "{}", escape.output);
+    }
+
+    #[test]
+    fn move_file_renames_and_never_overwrites() {
+        let ws = Ws::new("mv");
+        seed(&ws);
+        let t = fs();
+        let r = t.execute("move_file", &json!({"from": "notes.md", "to": "docs/notes.md"}), ws.root());
+        assert!(r.ok, "{}", r.output);
+        assert!(ws.root().join("docs/notes.md").exists() && !ws.root().join("notes.md").exists());
+        let clash = t.execute("move_file", &json!({"from": "engine/rhi.h", "to": "engine/sched.cpp"}), ws.root());
+        assert!(!clash.ok && clash.output.contains("never overwrites"), "{}", clash.output);
+        assert!(read(&ws, "engine/sched.cpp").contains("device_"));
+        let into_self = t.execute("move_file", &json!({"from": "engine", "to": "engine/sub"}), ws.root());
+        assert!(!into_self.ok, "{}", into_self.output);
+        let out = t.execute("move_file", &json!({"from": "engine/rhi.h", "to": "../rhi.h"}), ws.root());
+        assert!(!out.ok && out.output.contains("outside the workspace"), "{}", out.output);
+    }
+
+    #[test]
+    fn delete_file_moves_to_trash_and_refuses_directories() {
+        let ws = Ws::new("rm");
+        seed(&ws);
+        let trash = std::env::temp_dir().join(format!("rl_fs_trash_rm_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&trash);
+        let t = FsTools::with_trash(trash.clone());
+        let r = t.execute("delete_file", &json!({"file_path": "engine/sched.cpp"}), ws.root());
+        assert!(r.ok, "{}", r.output);
+        assert!(!ws.root().join("engine/sched.cpp").exists());
+        // The copy survives in the trash, under its workspace-relative path.
+        let mut kept = Vec::new();
+        walk(&trash, 0, &mut |_, rel| kept.push(rel.to_string()));
+        assert!(kept.iter().any(|k| k.ends_with("engine/sched.cpp")), "{kept:?}");
+        let dir = t.execute("delete_file", &json!({"file_path": "engine"}), ws.root());
+        assert!(!dir.ok && dir.output.contains("is a directory"), "{}", dir.output);
+        let out = t.execute("delete_file", &json!({"file_path": "../../etc/hosts"}), ws.root());
+        assert!(!out.ok && out.output.contains("outside the workspace"), "{}", out.output);
+        let _ = std::fs::remove_dir_all(&trash);
     }
 }

@@ -1,12 +1,12 @@
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BinaryHeap, HashSet},
+    collections::{BinaryHeap, HashMap, HashSet},
     env, fs,
     io::{BufRead, BufReader, Read, Write},
     net::{TcpListener, TcpStream},
     path::Path,
     process::{Child, Command, Stdio},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
     time::{Duration, Instant},
 };
 
@@ -58,6 +58,9 @@ struct ToolsCfg {
     enabled: bool,
     workspace: String,
     bash: String,
+    /// Declare run_python / save_tool / run_tool. Off by default: see
+    /// `tools::ToolRuntime::scripts`.
+    script_tools: bool,
 }
 
 /// Server-side workspace: a repo directory the server indexes in place. The
@@ -118,12 +121,28 @@ struct LlamaCfg {
     /// cache shift when the prompt diverges mid-way; 0 = off. Exact-prefix
     /// reuse (cache_prompt) is independent of this and always on.
     cache_reuse: u32,
+    /// Most tokens any ONE generation may produce, thinking included: a plain
+    /// chat reply, or one round of the tool loop. It used to be "whatever is
+    /// left in the window", and a model stuck in a loop then generated 30k
+    /// tokens over twelve minutes in a single round.
+    max_reply_tokens: u32,
+    /// Most tokens one user turn may generate across all its tool rounds.
+    /// Past it, the loop stops offering tools and asks for the answer.
+    max_turn_tokens: u32,
 }
 impl Default for LlamaCfg {
     fn default() -> Self {
-        Self { binary: String::new(), port: 8079, startup_timeout: 120, cache_reuse: 256 }
+        Self {
+            binary: String::new(), port: 8079, startup_timeout: 120, cache_reuse: 256,
+            max_reply_tokens: DEFAULT_MAX_REPLY_TOKENS, max_turn_tokens: DEFAULT_MAX_TURN_TOKENS,
+        }
     }
 }
+
+const DEFAULT_MAX_REPLY_TOKENS: u32 = 8192;
+/// VRAM held back for an MTP prediction head (see plan_and_apply_launch).
+const MTP_RESERVE_MIB: u64 = 700;
+const DEFAULT_MAX_TURN_TOKENS: u32 = 32768;
 
 /// Sampling + model identity only. Every hardware-shaped parameter
 /// (gpu_layers, context, flash-attn, KV quantization, draft offload) is now
@@ -152,7 +171,9 @@ impl Default for DefaultsCfg {
             model: String::new(), models_dir: "models".into(),
             ctx: 32768,
             temperature: 0.7, top_k: 40, top_p: 0.9, repeat_penalty: 1.1,
-            reasoning_effort: String::new(),
+            // Medium unless config says otherwise: xhigh thinks before every
+            // tool call, which multiplies turn time in an agentic loop.
+            reasoning_effort: "medium".into(),
         }
     }
 }
@@ -689,6 +710,8 @@ struct RuntimeCfg {
     gpu_layers_draft: i32,
     threads: usize,           // generation threads, derived from SystemInfo
     cache_reuse: u32,         // --cache-reuse chunk size; 0 = off
+    max_reply_tokens: u64,    // cap on one generation (see LlamaCfg)
+    max_turn_tokens: u64,     // cap on one turn's tool loop (see LlamaCfg)
     // Hardware plan: the resolved preset plus the real free-VRAM reading used
     // to size KV/context per model. Context, flash-attn, KV quantization and
     // parallel slots are all derived from these — never read from the file.
@@ -734,6 +757,9 @@ struct Model {
     spec_draft_n_max: u32,
     draft_model: String,
     gpu_layers_draft: i32,
+    /// GGUF carries `*.ssm.*` keys (hybrid attention/SSM). Read once at
+    /// discovery; decides whether `--cache-reuse` can be passed at all.
+    hybrid: bool,
 }
 
 fn discover_models(
@@ -751,6 +777,7 @@ fn discover_models(
             if !fname.ends_with(".gguf") { return None; }
             if exclude.iter().any(|ex| ex.eq_ignore_ascii_case(&fname)) { return None; }
             let path = e.path().to_string_lossy().to_string();
+            let hybrid = gguf_has_ssm(&path);
             Some(if let Some(k) = known.iter().find(|m| m.filename == fname) {
                 Model {
                     filename: fname, path,
@@ -767,6 +794,7 @@ fn discover_models(
                     kv_factor: k.kv_factor,
                     spec_type: k.spec_type.clone(), spec_draft_n_max: k.spec_draft_n_max,
                     draft_model: k.draft_model.clone(), gpu_layers_draft: k.gpu_layers_draft,
+                    hybrid,
                 }
             } else {
                 // Discovered-on-disk model with no [[models]] entry: hardware
@@ -781,6 +809,7 @@ fn discover_models(
                     kv_factor: def_kv_factor(),
                     spec_type: String::new(), spec_draft_n_max: def_spec_nmax(),
                     draft_model: String::new(), gpu_layers_draft: def_ngl_draft(),
+                    hybrid,
                 }
             })
         })
@@ -841,14 +870,44 @@ fn count_tokens(llama_port: u16, text: &str) -> u64 {
     if text.is_empty() {
         return 0;
     }
+    let key = {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        text.hash(&mut h);
+        h.finish()
+    };
+    if let Some(n) = token_cache().lock().unwrap().get(&key) {
+        return *n;
+    }
     let body = serde_json::json!({"content": text}).to_string();
-    match http_post_json("127.0.0.1", llama_port, "/tokenize", &body, 30) {
+    let counted = match http_post_json("127.0.0.1", llama_port, "/tokenize", &body, 30) {
         Ok(resp) => serde_json::from_str::<serde_json::Value>(&resp)
             .ok()
-            .and_then(|v| v["tokens"].as_array().map(|a| a.len() as u64))
-            .unwrap_or_else(|| estimate_tokens(text)),
-        Err(_) => estimate_tokens(text),
+            .and_then(|v| v["tokens"].as_array().map(|a| a.len() as u64)),
+        Err(_) => None,
+    };
+    match counted {
+        Some(n) => {
+            let mut c = token_cache().lock().unwrap();
+            if c.len() >= TOKEN_CACHE_MAX { c.clear(); }
+            c.insert(key, n);
+            n
+        }
+        // Estimates are never cached: a mid-restart miss must be recounted.
+        None => estimate_tokens(text),
     }
+}
+
+/// Real token counts keyed by content hash. History messages are immutable
+/// once stored, so a 200-message thread costs 200 /tokenize round trips on
+/// its FIRST turn only. Counts are tokenizer-specific: cleared on model load.
+const TOKEN_CACHE_MAX: usize = 50_000;
+fn token_cache() -> &'static Mutex<HashMap<u64, u64>> {
+    static CACHE: OnceLock<Mutex<HashMap<u64, u64>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+fn token_cache_clear() {
+    token_cache().lock().unwrap().clear();
 }
 
 /// One budgeted message: the wire-format message, its exchange group, and its
@@ -863,6 +922,9 @@ struct BMsg {
     msg: serde_json::Value,
     group: u32,
     pinned: bool,
+    /// A digest left behind by eviction (see `stub_for`). Stubs are evicted
+    /// outright when their turn comes — never re-digested.
+    stub: bool,
     tokens: u64,
 }
 
@@ -870,16 +932,10 @@ fn bmsg_total(msgs: &[BMsg]) -> u64 {
     msgs.iter().map(|m| m.tokens).sum()
 }
 
-/// Drop whole exchanges, oldest first, until `total + need <= cap`. Pinned
-/// groups and the group of the newest message are never victims, so this can
-/// free less than asked — the caller re-checks the budget after.
-///
-/// Because everything before the first dropped group is byte-identical to the
-/// previous request, eviction only invalidates the KV prefix from the cut
-/// onward: the system message and pinned files (the largest block) still hit.
 /// The oldest evictable group: not the newest message's group, and with NO
 /// pinned member — eviction removes whole groups, so a per-message pin check
-/// would silently take a pinned member down with its group.
+/// would silently take a pinned member down with its group. The digest sits
+/// in the pinned system group, so it is never a victim here.
 fn evictable_group(msgs: &[BMsg]) -> Option<u32> {
     let newest = msgs.last()?.group;
     msgs.iter()
@@ -888,25 +944,110 @@ fn evictable_group(msgs: &[BMsg]) -> Option<u32> {
         .find(|g| msgs.iter().filter(|m| m.group == *g).all(|m| !m.pinned))
 }
 
-/// Force-drop exactly one exchange regardless of fit (the regrow retry:
-/// a tool call cut mid-JSON by the budget needs room, not a lecture).
-fn evict_one(msgs: &mut Vec<BMsg>) -> usize {
-    match evictable_group(msgs) {
-        Some(g) => {
-            msgs.retain(|m| m.group != g);
-            1
-        }
-        None => 0,
+/// Longest slice of a question or answer kept in the eviction digest.
+const STUB_MAX_CHARS: usize = 240;
+/// Entries the rolling digest keeps (~60 tokens each, so ~1.5k tokens at
+/// most). Beyond this the oldest entry goes — the digest never grows without
+/// bound, and never costs more than a couple of exchanges' worth of window.
+const DIGEST_MAX_ENTRIES: usize = 24;
+const DIGEST_HEADER: &str = "[earlier exchanges, condensed to fit the context window — oldest first]";
+
+/// One digest line for an evicted exchange: what was asked, how it was
+/// answered, and that tool output existed.
+fn digest_entry(members: &[&BMsg]) -> Option<String> {
+    let asked = members.iter()
+        .find(|m| m.msg["role"] == "user")
+        .and_then(|m| m.msg["content"].as_str())?;
+    let answered = members.iter().rev()
+        .find(|m| m.msg["role"] == "assistant")
+        .and_then(|m| m.msg["content"].as_str())
+        .filter(|c| !c.trim().is_empty());
+    let tool_results = members.iter().filter(|m| m.msg["role"] == "tool").count();
+    let mut e = format!("- asked: {}", prefix_at_boundary(asked.trim(), STUB_MAX_CHARS).replace('\n', " "));
+    if let Some(a) = answered {
+        e.push_str(&format!("\n  answered: {}", prefix_at_boundary(a.trim(), STUB_MAX_CHARS).replace('\n', " ")));
     }
+    if tool_results > 0 {
+        e.push_str(&format!("\n  ({tool_results} tool result(s) omitted)"));
+    }
+    Some(e)
+}
+
+/// The rolling digest: ONE message, right after the system block, holding a
+/// line per evicted exchange. A sliding window that drops whole exchanges
+/// makes the model forget decisions taken ten turns ago in a long refactor;
+/// the digest keeps the thread of the conversation at ~60 tokens per
+/// exchange. It lives in group 0 (the pinned system group) so ordinary
+/// eviction never takes it whole; it shrinks entry by entry instead, and
+/// only once no real exchange is left to evict.
+///
+/// Cache cost: the digest changes on every eviction, which invalidates the
+/// KV prefix from its position — exactly where the sliding window already
+/// cut, so this costs nothing the old behaviour did not. The system message
+/// and pinned files ahead of it still hit.
+fn digest_entries(msgs: &[BMsg]) -> Vec<String> {
+    msgs.iter().find(|m| m.stub)
+        .and_then(|m| m.msg["content"].as_str())
+        .map(|c| c.lines().skip(1).fold(Vec::new(), |mut v: Vec<String>, l| {
+            if l.starts_with("- ") || v.is_empty() { v.push(l.to_string()); }
+            else { let last = v.last_mut().unwrap(); last.push('\n'); last.push_str(l); }
+            v
+        }))
+        .unwrap_or_default()
+}
+
+fn write_digest(msgs: &mut Vec<BMsg>, entries: &[String]) {
+    msgs.retain(|m| !m.stub);
+    if entries.is_empty() { return; }
+    let content = format!("{DIGEST_HEADER}\n{}", entries.join("\n"));
+    let at = msgs.iter().position(|m| m.group != 0).unwrap_or(msgs.len());
+    msgs.insert(at, BMsg {
+        msg: serde_json::json!({"role": "user", "content": content}),
+        group: 0,
+        pinned: false,
+        stub: true,
+        tokens: estimate_tokens(&content) + PER_MSG_OVERHEAD,
+    });
+}
+
+/// One eviction step. The oldest evictable exchange is folded into the
+/// digest (`Some(true)`); with none left, the digest gives up its oldest
+/// entry (`Some(false)`). `None` when nothing may move. Only real exchanges
+/// count toward the "exchanges condensed" figure the UI shows.
+fn evict_step(msgs: &mut Vec<BMsg>) -> Option<bool> {
+    let mut entries = digest_entries(msgs);
+    if let Some(g) = evictable_group(msgs) {
+        let entry = {
+            let members: Vec<&BMsg> = msgs.iter().filter(|m| m.group == g).collect();
+            digest_entry(&members)
+        };
+        msgs.retain(|m| m.group != g);
+        if let Some(e) = entry {
+            entries.push(e);
+            if entries.len() > DIGEST_MAX_ENTRIES { entries.remove(0); }
+        }
+        write_digest(msgs, &entries);
+        return Some(true);
+    }
+    if entries.is_empty() { return None; }
+    entries.remove(0);
+    write_digest(msgs, &entries);
+    Some(false)
+}
+
+/// Force one eviction step regardless of fit (the regrow retry: a tool call
+/// cut mid-JSON by the budget needs room, not a lecture). 1 if anything moved.
+fn evict_one(msgs: &mut Vec<BMsg>) -> usize {
+    evict_step(msgs).map(|_| 1).unwrap_or(0)
 }
 
 fn evict_to_fit(msgs: &mut Vec<BMsg>, cap: u64, need: u64) -> usize {
     let mut evicted = 0usize;
     while bmsg_total(msgs) + need > cap {
-        if evict_one(msgs) == 0 {
-            break;
+        match evict_step(msgs) {
+            None => break,
+            Some(real) => if real { evicted += 1 },
         }
-        evicted += 1;
     }
     evicted
 }
@@ -979,21 +1120,228 @@ fn sanitize_matching(s: &str, select: impl Fn(&str) -> bool) -> String {
 /// the syntax wrong should be told so, not silently treated as a final
 /// answer. It must not fire on an answer that merely discusses the tools.
 fn looks_like_tool_attempt(text: &str) -> bool {
-    text.contains("\"arguments\"")
-        || text.contains("\"parameters\"")
+    let names_a_tool = || tools::TOOL_NAMES.iter().any(|t| text.contains(&format!("\"{t}\"")));
+    // A bare "arguments"/"parameters" key is ordinary in an answer that shows
+    // JSON or discusses an API; it is an attempt only alongside a tool name.
+    ((text.contains("\"arguments\"") || text.contains("\"parameters\"")) && names_a_tool())
         || text.contains("<tool_call>")
         || text.contains("<function=")
         || tools::TOOL_NAMES.iter().any(|t| text.contains(&format!("<{t}")))
         // A quoted tool name next to a "name" key: a JSON call attempt in
         // some shape that did not parse. The bare name alone is prose.
-        || (text.contains("\"name\"")
-            && tools::TOOL_NAMES.iter().any(|t| text.contains(&format!("\"{t}\""))))
+        || (text.contains("\"name\"") && names_a_tool())
+}
+
+/// Tool results shorter than this are kept whatever their age: a stub would
+/// not be much smaller.
+const COMPACT_MIN_BYTES: usize = 400;
+
+/// Which earlier tool results to replace with a stub, keyed by index into the
+/// client's message list. See the call site for the policy.
+fn compact_plan(messages: &[ChatMsg]) -> HashMap<usize, String> {
+    let mut out = HashMap::new();
+    let Some(last_user) = messages.iter().rposition(|m| m.role == "user") else { return out };
+    // Start of the previous turn: the user message before the newest one.
+    let prev_user = messages[..last_user].iter().rposition(|m| m.role == "user");
+    // Relevance terms: identifiers and paths in the new question, plus the
+    // backticked names in the previous answer ("that function" refers to it).
+    let ident = regex::Regex::new(r"[A-Za-z_][A-Za-z0-9_./-]{3,}").unwrap();
+    let tick = regex::Regex::new(r"`([^`\n]{3,80})`").unwrap();
+    const STOP: &[&str] = &["this", "that", "what", "which", "where", "with", "from", "have", "does",
+        "there", "then", "than", "them", "they", "about", "would", "could", "should", "into",
+        "file", "files", "code", "function", "please", "thanks", "show", "tell", "explain"];
+    let mut terms: Vec<String> = ident.find_iter(&messages[last_user].content)
+        .map(|m| m.as_str().trim_end_matches(['.', '/', '-']).to_string())
+        .filter(|t| t.len() >= 4 && !STOP.contains(&t.to_ascii_lowercase().as_str()))
+        .collect();
+    if let Some(ans) = messages[..last_user].iter().rev()
+        .find(|m| m.role == "assistant" && m.tool_calls.is_none()) {
+        for c in tick.captures_iter(&ans.content) {
+            let t = c[1].split(['(', ' ']).next().unwrap_or("").rsplit("::").next().unwrap_or("").to_string();
+            if t.len() >= 4 { terms.push(t); }
+        }
+    }
+    // tool_call_id -> (name, args) for the stub text and path matching.
+    let mut calls: HashMap<String, (String, serde_json::Value)> = HashMap::new();
+    for m in messages {
+        if let Some(arr) = m.tool_calls.as_ref().and_then(|t| t.as_array()) {
+            for tc in arr {
+                let id = tc["id"].as_str().unwrap_or("").to_string();
+                let name = tc["function"]["name"].as_str().unwrap_or("").to_string();
+                let args = tc["function"]["arguments"].as_str()
+                    .and_then(|a| serde_json::from_str(a).ok()).unwrap_or(serde_json::Value::Null);
+                calls.insert(id, (name, args));
+            }
+        }
+    }
+    for (i, m) in messages.iter().enumerate().take(last_user) {
+        if m.role != "tool" || m.content.len() < COMPACT_MIN_BYTES { continue; }
+        let (name, args) = m.tool_call_id.as_ref().and_then(|id| calls.get(id)).cloned()
+            .unwrap_or_else(|| ("tool".into(), serde_json::Value::Null));
+        let in_prev_turn = prev_user.is_some_and(|p| i > p);
+        let relevant = in_prev_turn && {
+            let path = args["file_path"].as_str().or_else(|| args["path"].as_str()).unwrap_or("");
+            terms.iter().any(|t| m.content.contains(t.as_str())
+                || (!path.is_empty() && (path.contains(t.as_str()) || t.contains(path))))
+        };
+        if relevant { continue; }
+        out.insert(i, format!(
+            "[result of {} from an earlier turn — omitted to save context ({} lines). \
+             Call the tool again if you need it.]",
+            summarize_call(&name, &args), m.content.lines().count()
+        ));
+    }
+    out
+}
+
+/// README bytes included in the project overview.
+const OVERVIEW_README_BYTES: usize = 3000;
+/// Directory lines included in the project overview.
+const OVERVIEW_MAX_DIRS: usize = 60;
+
+/// "What is this repo": the README's opening and the directory layout two
+/// levels deep, so a new conversation does not spend its first rounds on
+/// list_dir. Cached per workspace and README mtime; byte-stable otherwise.
+fn project_overview(root: &Path) -> String {
+    static CACHE: OnceLock<Mutex<HashMap<String, (u64, String)>>> = OnceLock::new();
+    let readme = ["README.md", "readme.md", "Readme.md", "README", "README.txt"]
+        .iter().map(|n| root.join(n)).find(|p| p.is_file());
+    let stamp = readme.as_ref()
+        .and_then(|p| p.metadata().ok()?.modified().ok())
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs()).unwrap_or(0);
+    let key = root.to_string_lossy().to_string();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some((st, text)) = cache.lock().unwrap().get(&key) {
+        if *st == stamp { return text.clone(); }
+    }
+
+    let mut out = String::from("\n\n--- workspace overview ---\n");
+    if let Some(p) = &readme {
+        if let Ok(text) = fs::read_to_string(p) {
+            let head = prefix_at_boundary(&text, OVERVIEW_README_BYTES);
+            // End on a whole line.
+            let head = if head.len() < text.len() { head.rsplit_once('\n').map_or(head, |(a, _)| a) } else { head };
+            out.push_str(&format!("README ({}):\n{}\n", p.file_name().unwrap().to_string_lossy(), head.trim_end()));
+            if head.len() < text.len() { out.push_str("[README continues — read_file it for more]\n"); }
+        }
+    }
+    out.push_str("Layout (directories two levels deep, with file counts; vendored and build trees omitted):\n");
+    let skip = |name: &str| name.starts_with('.') || fs_tools::SKIP_DIRS.contains(&name);
+    let count_files = |d: &Path| fs::read_dir(d).map(|it| it.flatten().filter(|e| e.path().is_file()).count()).unwrap_or(0);
+    let mut lines = 0usize;
+    let mut top: Vec<_> = fs::read_dir(root).map(|it| it.flatten().collect()).unwrap_or_default();
+    top.sort_by_key(|e| e.file_name());
+    let root_files: Vec<String> = top.iter().filter(|e| e.path().is_file())
+        .map(|e| e.file_name().to_string_lossy().to_string()).collect();
+    if !root_files.is_empty() {
+        out.push_str(&format!("  ./ {}\n", root_files.join(", ")));
+    }
+    'walk: for e in top.iter().filter(|e| e.path().is_dir()) {
+        let name = e.file_name().to_string_lossy().to_string();
+        if skip(&name) { continue; }
+        out.push_str(&format!("  {name}/ ({} files)\n", count_files(&e.path())));
+        lines += 1;
+        let mut sub: Vec<_> = fs::read_dir(e.path()).map(|it| it.flatten().filter(|s| s.path().is_dir()).collect()).unwrap_or_default();
+        sub.sort_by_key(|s| s.file_name());
+        for s2 in sub {
+            let n2 = s2.file_name().to_string_lossy().to_string();
+            if skip(&n2) { continue; }
+            if lines >= OVERVIEW_MAX_DIRS { out.push_str("  …\n"); break 'walk; }
+            out.push_str(&format!("    {name}/{n2}/ ({} files)\n", count_files(&s2.path())));
+            lines += 1;
+        }
+    }
+    cache.lock().unwrap().insert(key, (stamp, out.clone()));
+    out
+}
+
+/// Lines of an outline listed before it is cut.
+const OUTLINE_MAX_ENTRIES: usize = 200;
+
+/// A file's structure from the RAG chunker: one line per function, type or
+/// block, with its line range and signature. Reading a 700-line file to find
+/// one function costs ~9k tokens; its outline costs a few hundred, after
+/// which the model reads only the range it needs.
+fn outline_file(root: &Path, chunker: &str, args: &serde_json::Value) -> tools::ToolResult {
+    let Some(raw) = args["file_path"].as_str().or_else(|| args["path"].as_str()) else {
+        return tools::ToolResult::err("error: outline_file needs `file_path`".into());
+    };
+    let path = match fs_tools::resolve(root, raw) {
+        Ok(p) => p,
+        Err(e) => return tools::ToolResult::err(e),
+    };
+    let rel = fs_tools::rel_path(root, &path);
+    if !path.is_file() {
+        return tools::ToolResult::err(format!("error: no such file: {rel}"));
+    }
+    let Ok(content) = fs::read_to_string(&path) else {
+        return tools::ToolResult::err(format!("error: {rel} is not a text file"));
+    };
+    let ext = path.extension().map(|e| e.to_string_lossy().to_string()).unwrap_or_default();
+    let input = serde_json::json!([{"name": rel, "content": content, "language": ext}]).to_string();
+    let child = Command::new("python3")
+        .arg(chunker)
+        .args(["--no-refs", "--no-summaries", "--no-metadata"])
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null())
+        .spawn();
+    let Ok(mut child) = child else {
+        return tools::ToolResult::err("error: could not run the chunker (python3)".into());
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(input.as_bytes());
+    }
+    let Ok(out) = child.wait_with_output() else {
+        return tools::ToolResult::err("error: the chunker failed".into());
+    };
+    let chunks: Vec<serde_json::Value> = serde_json::from_slice(&out.stdout).unwrap_or_default();
+    let lines: Vec<&str> = content.lines().collect();
+    let span = regex::Regex::new(r":(\d+)-(\d+)(?:\[\d+/\d+\])?$").unwrap();
+    let mut entries: Vec<(usize, usize, String, String)> = Vec::new();
+    for c in &chunks {
+        let kind = c["kind"].as_str().unwrap_or("");
+        let name = c["name"].as_str().unwrap_or("");
+        if kind == "block_part" || name.is_empty() || name == "<file>" { continue; }
+        let Some(cap) = c["source"].as_str().and_then(|src| span.captures(src)) else { continue };
+        let (a, b): (usize, usize) = (cap[1].parse().unwrap_or(0), cap[2].parse().unwrap_or(0));
+        if a == 0 || entries.iter().any(|e| e.0 == a && e.1 == b) { continue; }
+        // The signature: the first line of the block that is not a comment.
+        let sig = lines.iter().skip(a - 1).take(b.saturating_sub(a) + 1)
+            .map(|l| l.trim())
+            .find(|l| !l.is_empty() && !l.starts_with("//") && !l.starts_with("/*") && !l.starts_with('*') && !l.starts_with('#'))
+            .unwrap_or(name);
+        let kind = c["block_type"].as_str().filter(|k| !k.is_empty()).unwrap_or(kind).to_string();
+        entries.push((a, b, kind, prefix_at_boundary(sig, 120).to_string()));
+    }
+    entries.sort();
+    if entries.is_empty() {
+        return tools::ToolResult::ok(format!(
+            "[{rel}: {} lines, no functions or types recognised — use read_file with offset/limit]",
+            lines.len()
+        ));
+    }
+    let mut out = format!("{rel}: {} lines, {} blocks\n", lines.len(), entries.len());
+    for (a, b, kind, sig) in entries.iter().take(OUTLINE_MAX_ENTRIES) {
+        out.push_str(&format!("{a:>5}-{b:<5} {kind:<10} {sig}\n"));
+    }
+    if entries.len() > OUTLINE_MAX_ENTRIES {
+        out.push_str(&format!("[… {} more blocks]\n", entries.len() - OUTLINE_MAX_ENTRIES));
+    }
+    tools::ToolResult::ok(out)
+}
+
+/// Whether this turn's declaration list includes `name`.
+fn specs_declare(specs: &serde_json::Value, name: &str) -> bool {
+    specs.as_array().is_some_and(|a| a.iter().any(|t| t["function"]["name"] == name))
 }
 
 /// Compact one-line description of a call for the status chip: tool name plus
 /// the interesting argument (command, path, pattern, ...). Never the output —
 /// code leaking into the transcript teaches the model to quote it back.
 fn summarize_call(name: &str, args: &serde_json::Value) -> String {
+    if let (Some(f), Some(t)) = (args["from"].as_str(), args["to"].as_str()) {
+        return format!("{name} `{}` → `{}`", first_line(f, 40), first_line(t, 40));
+    }
     let detail = args["command"]
         .as_str()
         .or_else(|| args["file_path"].as_str())
@@ -1152,7 +1500,70 @@ mod budget_tests {
     use serde_json::json;
 
     fn m(role: &str, group: u32, pinned: bool, tokens: u64) -> BMsg {
-        BMsg { msg: json!({"role": role, "content": ""}), group, pinned, tokens }
+        BMsg { msg: json!({"role": role, "content": ""}), group, pinned, stub: false, tokens }
+    }
+
+    #[test]
+    fn loop_detector_fires_on_repeats_not_on_ordinary_text() {
+        let block = "### Step 1: Search for Swapchain Creation\nFirst, let's use grep_files to locate files containing mentions of swapchain creation.\n\n";
+        // A 128-byte block: the 200-byte tail recurs every 256 bytes, so a
+        // dozen repeats clear the four-hit threshold.
+        assert!(is_looping(&block.repeat(12)));
+        // A long period loops too: a 2 KB block four times over.
+        let long: String = (0..40).map(|i| format!("step {i}: grep then read the swapchain file\n")).collect();
+        assert!(is_looping(&long.repeat(5)));
+        // Varied code with repeated SHORT lines is fine.
+        let code: String = (0..300).map(|i| format!("    float field_{i} = 0.0f;\n    }}\n")).collect();
+        assert!(!is_looping(&code));
+        // Long indentation runs are not a loop.
+        assert!(!is_looping(&format!("fn x() {{{}}}", " ".repeat(5000))));
+        // Too short to judge.
+        assert!(!is_looping(&block.repeat(2)));
+    }
+
+    #[test]
+    fn recovers_a_bare_json_call_and_ignores_prose_examples() {
+        let qwen = "```xml\n{{\"name\": \"list_dir\", \"arguments\": {\"path\": \"engine\"}}}\n```";
+        let c = recover_tool_calls(qwen);
+        assert_eq!(c.len(), 1);
+        assert_eq!(c[0].name, "list_dir");
+        assert_eq!(c[0].arguments, "{\"path\":\"engine\"}");
+        // Two calls back to back, single-braced, "parameters" spelling.
+        let two = "{\"name\":\"read_file\",\"parameters\":{\"file_path\":\"a.h\"}}\n{\"name\":\"grep_files\",\"arguments\":{\"pattern\":\"x\"}}";
+        assert_eq!(recover_tool_calls(two).len(), 2);
+        // An unknown tool is not a call.
+        assert!(recover_tool_calls("{\"name\":\"rm_rf\",\"arguments\":{}}").is_empty());
+        // A real answer that shows an example call is left alone.
+        let prose = format!("{}\n{}", "x".repeat(500), "{\"name\":\"edit_file\",\"arguments\":{\"file_path\":\"a\",\"old_string\":\"b\",\"new_string\":\"c\"}}");
+        assert!(recover_tool_calls(&prose).is_empty());
+    }
+
+    #[test]
+    fn digest_accumulates_then_trims_itself_last() {
+        let mut msgs = vec![m("system", 0, true, 50)];
+        for g in 1..=4 {
+            msgs.push(BMsg { msg: json!({"role": "user", "content": format!("question {g}")}), group: g, pinned: false, stub: false, tokens: 100 });
+            msgs.push(BMsg { msg: json!({"role": "assistant", "content": format!("answer {g}")}), group: g, pinned: false, stub: false, tokens: 100 });
+        }
+        msgs.push(m("user", 5, true, 50));
+        // Room for roughly one exchange: three must go, and all three land in ONE digest.
+        let n = evict_to_fit(&mut msgs, 420, 0);   // 900 → 300 + a 3-line digest (~65) fits; two evictions (~545) do not
+        assert_eq!(n, 3);
+        let d: Vec<_> = msgs.iter().filter(|x| x.stub).collect();
+        assert_eq!(d.len(), 1);
+        let text = d[0].msg["content"].as_str().unwrap();
+        assert!(text.contains("question 1") && text.contains("question 3"), "{text}");
+        assert!(!text.contains("question 4"));
+        assert!(msgs.iter().any(|x| x.group == 4));
+        // Group 4 is still a real exchange: it goes before the digest shrinks.
+        assert_eq!(evict_step(&mut msgs), Some(true));
+        assert!(!msgs.iter().any(|x| x.group == 4));
+        // Nothing real left to evict: the digest sheds its oldest line.
+        let before = digest_entries(&msgs).len();
+        assert_eq!(before, 4);
+        assert_eq!(evict_step(&mut msgs), Some(false));
+        assert_eq!(digest_entries(&msgs).len(), before - 1);
+        assert!(!msgs.iter().any(|x| x.stub && x.msg["content"].as_str().unwrap().contains("question 1")));
     }
 
     #[test]
@@ -1166,10 +1577,15 @@ mod budget_tests {
             m("assistant", 2, false, 50),
             m("user", 3, true, 50),
         ];
-        let n = evict_to_fit(&mut msgs, 300, 50);
+        let n = evict_to_fit(&mut msgs, 330, 20);   // 350 > 310 to start; 250 + digest(~35) fits after one
         assert_eq!(n, 1);
         // Group 1 went whole — never an assistant kept without its question.
         assert!(msgs.iter().all(|x| x.group != 1));
+        // ...and left one digest line behind, in the pinned system group.
+        let d: Vec<_> = msgs.iter().filter(|x| x.stub).collect();
+        assert_eq!(d.len(), 1);
+        assert_eq!(d[0].group, 0);
+        assert!(d[0].msg["content"].as_str().unwrap().starts_with(DIGEST_HEADER));
         assert!(msgs.iter().any(|x| x.group == 2));
     }
 
@@ -2796,7 +3212,14 @@ fn llama_args(cfg: &RuntimeCfg, model: &Model) -> Vec<String> {
         "--jinja".into(),
     ];
     if cfg.cache_reuse > 0 {
-        args.extend(["--cache-reuse".into(), cfg.cache_reuse.to_string()]);
+        if model.hybrid {
+            // llama-server logs "cache_reuse is not supported by this context"
+            // and disables it for hybrid SSM models; say so here instead of
+            // promising cache-shift salvage the model cannot deliver.
+            eprintln!("[llama]   cache_reuse off: hybrid attention/SSM model (recurrent state cannot shift)");
+        } else {
+            args.extend(["--cache-reuse".into(), cfg.cache_reuse.to_string()]);
+        }
     }
     // No --embedding here: embeddings run in a dedicated ManagedServer so
     // the main model keeps maximum KV cache for generation.
@@ -3066,7 +3489,10 @@ fn record_vram_measurement(st: &Shared) {
 
     eprintln!("[plan] measured {model}: {delta} MiB resident at ngl={ngl} ctx={ctx} \
                (KV ~{kv_mib} MiB) → non-KV footprint {base} MiB");
-    s.vram_cache.entries.insert(model, (base, ngl));
+    // MTP launches are measured under their own key: the prediction head is
+    // resident too, and a figure taken without it would under-plan VRAM.
+    let key = if s.cfg.spec_type == "draft-mtp" { format!("{model}+mtp") } else { model };
+    s.vram_cache.entries.insert(key, (base, ngl));
     s.vram_cache.save();
 }
 
@@ -3512,8 +3938,27 @@ fn weight_mib(path: &str) -> u64 {
 /// to scale weight/KV to the offloaded fraction under partial `-ngl`. Returns
 /// None on any parse issue so callers fall back to a whole-model estimate.
 fn gguf_block_count(path: &str) -> Option<u32> {
+    gguf_scan(path)?.block_count
+}
+
+/// True when the GGUF declares `*.ssm.*` keys: a hybrid attention/SSM model
+/// (Qwen3.5/3.6, Qwen3-Next). llama.cpp cannot shift the recurrent state, so
+/// `--cache-reuse` is refused for these and must not be passed.
+fn gguf_has_ssm(path: &str) -> bool {
+    gguf_scan(path).map(|m| m.has_ssm).unwrap_or(false)
+}
+
+struct GgufScan {
+    block_count: Option<u32>,
+    has_ssm: bool,
+}
+
+/// Walk the architecture keys at the front of a GGUF. Stops at the first
+/// `tokenizer.*` key: the vocab arrays behind it run to several MiB and carry
+/// nothing the planner needs.
+fn gguf_scan(path: &str) -> Option<GgufScan> {
     let mut f = fs::File::open(path).ok()?;
-    let mut buf = vec![0u8; 1 << 20];   // metadata lives at the front; 1 MiB is ample
+    let mut buf = vec![0u8; 4 << 20];   // architecture keys precede the tokenizer
     let n = f.read(&mut buf).ok()?;
     let d = &buf[..n];
     if d.len() < 24 || &d[0..4] != b"GGUF" { return None; }
@@ -3564,14 +4009,17 @@ fn gguf_block_count(path: &str) -> Option<u32> {
     let _version = rd_u32(d, &mut p)?;
     let _tensor_count = rd_u64(d, &mut p)?;
     let kv_count = rd_u64(d, &mut p)?;
+    let mut out = GgufScan { block_count: None, has_ssm: false };
     for _ in 0..kv_count {
-        let key = rd_str(d, &mut p)?;
-        let vtype = rd_u32(d, &mut p)?;
+        let Some(key) = rd_str(d, &mut p) else { break };
+        if key.starts_with("tokenizer.") { break; }
+        let Some(vtype) = rd_u32(d, &mut p) else { break };
         let is_bc = key.ends_with(".block_count");
-        let v = read_value(d, &mut p, vtype, &rd_u32, &rd_u64, &rd_str, &scalar_w)?;
-        if is_bc && v > 0 { return u32::try_from(v).ok(); }
+        if key.contains(".ssm.") { out.has_ssm = true; }
+        let Some(v) = read_value(d, &mut p, vtype, &rd_u32, &rd_u64, &rd_str, &scalar_w) else { break };
+        if is_bc && v > 0 && out.block_count.is_none() { out.block_count = u32::try_from(v).ok(); }
     }
-    None
+    Some(out)
 }
 
 
@@ -3775,7 +4223,12 @@ fn plan_launch(
         let weight = ((file_mib as f64) * frac) as u64;
         // ≥ one layer's share: KV never prices at zero while layers are resident.
         let kv_scale = frac.max(1.0 / total as f64);
-        let ngl = if requested_ngl < 0 && off == total { -1 } else { off as i32 };
+        // Full offload is `-ngl 99`, never `-ngl block_count`: llama.cpp puts
+        // the output layer on the GPU only when ngl EXCEEDS the block count.
+        // Measured on the 9B (33 blocks): -ngl 33 = 41 t/s, -ngl 34 = 49 t/s —
+        // a positive request at or above the block count means "all of it".
+        let full_request = requested_ngl < 0 || requested_ngl as u32 >= total;
+        let ngl = if full_request && off == total { -1 } else { off as i32 };
         size_ctx(ngl, weight, kv_scale)
     };
 
@@ -4019,6 +4472,10 @@ struct ChunkChoice {
 #[derive(Deserialize)]
 struct ChunkDelta {
     #[serde(default)] content: Option<String>,
+    /// Thinking-mode text, split out by llama-server's reasoning parser.
+    /// Relayed as `{"reasoning": ...}` so the UI can show the model working
+    /// instead of a silent 10-second gap before the first visible token.
+    #[serde(default)] reasoning_content: Option<String>,
     #[serde(default)] tool_calls: Vec<ToolCallDelta>,
 }
 #[derive(Deserialize)]
@@ -4168,6 +4625,11 @@ fn main() {
         gpu_layers_draft: def_ngl_draft(),
         threads: sys.gen_threads(),
         cache_reuse: file_cfg.llama.cache_reuse,
+        // 0 in the file means "use the default", never "no cap".
+        max_reply_tokens: if file_cfg.llama.max_reply_tokens == 0 { DEFAULT_MAX_REPLY_TOKENS }
+                          else { file_cfg.llama.max_reply_tokens }.max(512) as u64,
+        max_turn_tokens: if file_cfg.llama.max_turn_tokens == 0 { DEFAULT_MAX_TURN_TOKENS }
+                         else { file_cfg.llama.max_turn_tokens }.max(1024) as u64,
         preset,
         free_vram_mib: free_vram,
         embed_enabled,
@@ -4221,7 +4683,7 @@ fn main() {
     let sys_info = sys.to_json();
 
     let tool_runtime = if file_cfg.tools.enabled {
-        match tools::ToolRuntime::new(Path::new("data"), &file_cfg.tools.bash).map(Arc::new) {
+        match tools::ToolRuntime::new(Path::new("data"), &file_cfg.tools.bash, file_cfg.tools.script_tools).map(Arc::new) {
             Ok(rt) => {
                 if file_cfg.tools.workspace.is_empty() {
                     eprintln!("[tools] workspace: (none — fs tools refuse until one is set)");
@@ -4287,7 +4749,23 @@ fn main() {
         std::thread::spawn(move || {
             let t0 = Instant::now();
             match ensure_embed_ready(&bg) {
-                Ok(()) => eprintln!("[embed] ready in {:.1}s", t0.elapsed().as_secs_f64()),
+                Ok(()) => {
+                    eprintln!("[embed] ready in {:.1}s", t0.elapsed().as_secs_f64());
+                    // Retrieval is the default way the model finds context, so
+                    // the workspace is indexed at boot — incrementally: the
+                    // manifest skips files whose mtime and size are unchanged.
+                    let has_ws = {
+                        let mut s = bg.lock().unwrap();
+                        if s.workspace.manifest.path.is_empty() && !s.tools_workspace.is_empty() {
+                            s.workspace.manifest.path = s.tools_workspace.clone();
+                        }
+                        !s.workspace.manifest.path.is_empty()
+                    };
+                    if has_ws {
+                        eprintln!("[rag] indexing the workspace in the background");
+                        spawn_bulk_index(&bg, false, false);
+                    }
+                }
                 Err(e) => eprintln!("[embed] eager start failed: {e} — retrying on first RAG use"),
             }
         });
@@ -4336,17 +4814,41 @@ fn apply_model_params(cfg: &mut RuntimeCfg, m: &Model) {
 /// Offload, context, flash-attn and KV quantization come back coupled and
 /// legal. Only reserve embed VRAM when the embed server offloads to GPU.
 fn plan_and_apply_launch(cfg: &mut RuntimeCfg, m: &Model, cache: &VramCache) {
-    let embed_reserve =
+    let mut embed_reserve =
         if cfg.embed_enabled && cfg.preset.embed_ngl > 0 { EMBED_RESERVE_MIB } else { 0 };
+    // MTP self-speculation runs the model's own prediction head with its own
+    // KV: measured +528 MiB on the 9B at 32k context. Its launches are
+    // measured under a separate cache key; until that measurement exists the
+    // head is covered by a fixed reserve. Adding the reserve on top of a
+    // measurement that already includes the head halved the window.
+    let mtp = m.spec_type == "draft-mtp";
+    let key = if mtp { format!("{}+mtp", m.filename) } else { m.filename.clone() };
     let layers = gguf_block_count(&m.path).unwrap_or(0);
-    let wf = cache.factor(&m.filename, weight_mib(&m.path), layers).unwrap_or(1.0);
+    let measured = cache.factor(&key, weight_mib(&m.path), layers);
+    if mtp && measured.is_none() {
+        embed_reserve += MTP_RESERVE_MIB;
+    }
+    // No MTP measurement yet: plan from the plain one plus the reserve.
+    let wf = measured
+        .or_else(|| cache.factor(&m.filename, weight_mib(&m.path), layers))
+        .unwrap_or(1.0);
     if wf != 1.0 {
         eprintln!("[plan] {} measured at {:.0}% of its on-disk size — planning against that",
             m.filename, wf * 100.0);
     }
+    // q4_0 KV is honoured for hybrid models only: they keep a KV cache on a
+    // few attention layers and the measured needle recall held. A
+    // conventional transformer goes to q8_0 — Qwen2.5-Coder-7B at q4_0
+    // answered a RAII question with "WenII uses C++ to for AI++", and was
+    // correct at q8_0 and f16 (2026-10-16, CUDA, this build).
+    let mut preset = cfg.preset.clone();
+    if !m.hybrid && preset.cache_type == "q4_0" {
+        eprintln!("[plan] {}: conventional transformer — KV cache q4_0 → q8_0 (q4_0 degrades it to gibberish)", m.filename);
+        preset.cache_type = "q8_0";
+    }
     let plan = plan_launch(
         &m.path, cfg.ngl, cfg.free_vram_mib, embed_reserve, m.context_size,
-        m.kv_factor, wf, &cfg.preset,
+        m.kv_factor, wf, &preset,
     );
     cfg.ngl = plan.ngl;
     cfg.ctx = plan.ctx;
@@ -4508,6 +5010,7 @@ fn handle_load(st: &Shared, body: &str) -> serde_json::Value {
     // plan the new context against the REAL free-VRAM reading (the boot-time
     // value is stale once a model has been loaded/unloaded).
     { st.lock().unwrap().llama.stop(); }
+    token_cache_clear();
     cfg.free_vram_mib = probe_gpus().iter().map(|g| g.free_mib).max();
 
     apply_model_params(&mut cfg, &model);
@@ -5137,9 +5640,98 @@ struct PendingCall {
     arguments: String,
 }
 
+/// Prose a reply may carry around recovered JSON calls and still count as
+/// "the reply IS the call". Beyond this it is an answer that happens to show
+/// JSON, and nothing in it is executed.
+const RECOVER_MAX_PROSE: usize = 400;
+
+/// Recover tool calls a model wrote as plain JSON text instead of the native
+/// call format. Weak tool-callers do this every time: Qwen2.5-Coder-7B
+/// answered every tool request with ```xml {{"name": "list_dir",
+/// "arguments": {...}}}``` — a call in all but syntax — and llama-server's
+/// grammar did not catch it even under tool_choice "required". Each brace
+/// balanced object is tried; one layer of doubled braces is stripped; the
+/// name must be a declared tool and the arguments an object. Recovery only
+/// applies when little else is in the reply, so an answer that merely shows
+/// an example call is never executed.
+fn recover_tool_calls(text: &str) -> Vec<PendingCall> {
+    let bytes = text.as_bytes();
+    let mut calls = Vec::new();
+    let mut covered = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] != b'{' { i += 1; continue; }
+        let (mut depth, mut in_str, mut esc, mut end) = (0i32, false, false, None);
+        for (j, &b) in bytes[i..].iter().enumerate() {
+            if in_str {
+                if esc { esc = false; } else if b == b'\\' { esc = true; } else if b == b'"' { in_str = false; }
+                continue;
+            }
+            match b {
+                b'"' => in_str = true,
+                b'{' => depth += 1,
+                b'}' => { depth -= 1; if depth == 0 { end = Some(i + j + 1); break; } }
+                _ => {}
+            }
+        }
+        let Some(end) = end else { break };
+        let mut slice = &text[i..end];
+        while slice.len() > 2 && slice.starts_with("{{") && slice.ends_with("}}") {
+            slice = &slice[1..slice.len() - 1];
+        }
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(slice) {
+            let name = v["name"].as_str().unwrap_or("");
+            let args = if v["arguments"].is_object() { &v["arguments"] }
+                       else if v["parameters"].is_object() { &v["parameters"] }
+                       else { &serde_json::Value::Null };
+            if tools::TOOL_NAMES.contains(&name) && args.is_object() {
+                calls.push(PendingCall {
+                    id: format!("recovered-{}", calls.len()),
+                    name: name.to_string(),
+                    arguments: args.to_string(),
+                });
+                covered += end - i;
+                i = end;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    if calls.is_empty() || text.len().saturating_sub(covered) > RECOVER_MAX_PROSE {
+        return Vec::new();
+    }
+    calls
+}
+
+/// A stream is looping when its last LOOP_WINDOW bytes already occur
+/// LOOP_REPEATS times within the last LOOP_SPAN bytes. Checked every
+/// LOOP_CHECK_EVERY bytes of new text, so the cost stays negligible. Exact
+/// 200-byte repeats four times over are not something real code or prose
+/// does; a model stuck re-emitting the same block is.
+const LOOP_WINDOW: usize = 200;
+const LOOP_REPEATS: usize = 4;
+const LOOP_SPAN: usize = 12_000;
+const LOOP_CHECK_EVERY: usize = 400;
+
+fn is_looping(text: &str) -> bool {
+    if text.len() < LOOP_WINDOW * LOOP_REPEATS {
+        return false;
+    }
+    let floor = |mut i: usize| { while !text.is_char_boundary(i) { i -= 1; } i };
+    let tail = &text[floor(text.len() - LOOP_WINDOW)..];
+    if tail.trim().len() < LOOP_WINDOW / 4 {
+        return false;   // mostly whitespace: indentation runs, not a loop
+    }
+    let span = &text[floor(text.len().saturating_sub(LOOP_SPAN))..];
+    span.matches(tail).count() >= LOOP_REPEATS
+}
+
 /// Everything one generation round produced.
 struct RoundResult {
     content: String,
+    /// Thinking-mode text. Kept so an "answer" the model wrote inside an
+    /// unclosed think block can be detected and the round redone visibly.
+    reasoning: String,
     tool_calls: Vec<PendingCall>,
     finish_reason: Option<String>,
     /// Streamed content chunks (chunk count, not true tokens — kept for the
@@ -5217,10 +5809,12 @@ fn stream_llama_round(
 
     let mut rr = RoundResult {
         content: String::new(),
+        reasoning: String::new(),
         tool_calls: Vec::new(),
         finish_reason: None,
         token_count: 0,
     };
+    let (mut next_content_check, mut next_reasoning_check) = (LOOP_CHECK_EVERY, LOOP_CHECK_EVERY);
 
     for line in body_reader.lines().map_while(Result::ok) {
         let Some(data) = line.strip_prefix("data: ") else { continue };
@@ -5249,6 +5843,26 @@ fn stream_llama_round(
                 call.arguments.push_str(frag);
             }
         }
+        if let Some(reasoning) = choice.delta.reasoning_content.as_deref() {
+            if !reasoning.is_empty() {
+                rr.reasoning.push_str(reasoning);
+                rr.token_count += 1;
+                if !send_sse(stream, &serde_json::json!({"reasoning": reasoning})) {
+                    eprintln!("[gen] client disconnected during reasoning, cancelling");
+                    return Err(RoundErr::ClientGone);
+                }
+                if rr.reasoning.len() >= next_reasoning_check {
+                    next_reasoning_check = rr.reasoning.len() + LOOP_CHECK_EVERY;
+                    if is_looping(&rr.reasoning) {
+                        // Returning drops the upstream socket, which cancels
+                        // the generation server-side.
+                        eprintln!("[gen] reasoning is looping after {} tokens — stopped", rr.token_count);
+                        rr.finish_reason = Some("repetition".into());
+                        return Ok(rr);
+                    }
+                }
+            }
+        }
         if let Some(content) = choice.delta.content.as_deref() {
             if !content.is_empty() {
                 rr.content.push_str(content);
@@ -5261,6 +5875,14 @@ fn stream_llama_round(
                         rr.token_count
                     );
                     return Err(RoundErr::ClientGone);
+                }
+                if rr.content.len() >= next_content_check {
+                    next_content_check = rr.content.len() + LOOP_CHECK_EVERY;
+                    if is_looping(&rr.content) {
+                        eprintln!("[gen] reply is looping after {} tokens — stopped", rr.token_count);
+                        rr.finish_reason = Some("repetition".into());
+                        return Ok(rr);
+                    }
                 }
             }
         }
@@ -5278,7 +5900,7 @@ fn stream_completion(
     done_extra: serde_json::Value,
 ) {
     let t0 = Instant::now();
-    let rr = match stream_llama_round(stream, endpoint, llama_req) {
+    let mut rr = match stream_llama_round(stream, endpoint, llama_req) {
         Ok(rr) => rr,
         Err(RoundErr::ClientGone) => return,
         Err(RoundErr::Upstream(e)) => {
@@ -5286,7 +5908,50 @@ fn stream_completion(
             return;
         }
     };
+    // Same failure as the agentic loop guards against: the whole answer
+    // written inside an unclosed think block, nothing visible. One retry
+    // with thinking off for that request; a reply cut by the budget is not
+    // this case and is left alone.
+    if rr.content.trim().is_empty() && rr.finish_reason.as_deref() != Some("length") {
+        send_sse(stream, &serde_json::json!({"notice": "reply had no visible answer — asking again with thinking off"}));
+        let ask = if rr.reasoning.trim().is_empty() {
+            "Your last reply was empty. Answer the question now, in plain text."
+        } else {
+            "Your last reply contained only thinking and no visible answer. \
+             Write the answer itself now, outside of thinking."
+        };
+        let mut retry = llama_req.clone();
+        if let Some(arr) = retry["messages"].as_array_mut() {
+            arr.push(serde_json::json!({"role": "user", "content": ask}));
+        }
+        let mut kw = retry["chat_template_kwargs"].as_object().cloned().unwrap_or_default();
+        kw.insert("enable_thinking".into(), serde_json::json!(false));
+        retry["chat_template_kwargs"] = serde_json::Value::Object(kw);
+        match stream_llama_round(stream, endpoint, &retry) {
+            Ok(r2) => {
+                rr.token_count += r2.token_count;
+                rr.content = r2.content;
+            }
+            Err(RoundErr::ClientGone) => return,
+            Err(RoundErr::Upstream(e)) => {
+                send_sse(stream, &serde_json::json!({"error": e}));
+                return;
+            }
+        }
+    }
 
+    match rr.finish_reason.as_deref() {
+        Some("repetition") => {
+            send_sse(stream, &serde_json::json!({"notice": "stopped: the reply had started repeating itself"}));
+        }
+        Some("length") => {
+            send_sse(stream, &serde_json::json!({"notice": format!(
+                "stopped at the {}-token reply limit",
+                llama_req["max_tokens"].as_u64().unwrap_or(0)
+            )}));
+        }
+        _ => {}
+    }
     let mut ev = serde_json::json!({
         "done": true, "tokens": rr.token_count,
         "elapsed_ms": t0.elapsed().as_millis() as u64,
@@ -5600,7 +6265,6 @@ fn agentic_note(workspace: &str) -> String {
 
 fn handle_chat_stream(stream: &mut TcpStream, st: &Shared, req: &WriteReq, cfg: &RuntimeCfg) {
     const OUTPUT_RESERVE: u64 = 512;   // roomier reserve for conversational replies
-    const RAG_CANDIDATE_POOL: usize = 20;
 
     let model_ctx = cfg.ctx as u64;
 
@@ -5640,6 +6304,11 @@ fn handle_chat_stream(stream: &mut TcpStream, st: &Shared, req: &WriteReq, cfg: 
         block when you reference it. If retrieved reference material is present, \
         ground your answer in it and say so when it doesn't cover the question."
         .to_string();
+    // Project overview: README head plus directory layout. Stable for a
+    // given workspace, so it rides the prefix cache after the first turn.
+    if let Some(root) = workspace.as_deref() {
+        system.push_str(&project_overview(root));
+    }
     // Stable per conversation while the Agent toggle stays put; flipping the
     // toggle changes the system prefix and costs one full re-prefill.
     if let Some(rt) = &tool_rt {
@@ -5711,7 +6380,8 @@ fn handle_chat_stream(stream: &mut TcpStream, st: &Shared, req: &WriteReq, cfg: 
             .unwrap_or_default();
 
         if !query.trim().is_empty() {
-            match rag_retrieve(st, &query, RAG_CANDIDATE_POOL) {
+            let pool = { st.lock().unwrap().rag.cfg.search_results.max(1) };
+            match rag_retrieve(st, &query, pool) {
                 Ok(hits) if !hits.is_empty() => {
                     // RAG shares the window with pinned code and the
                     // dialogue: cap at 40% of ctx AND whatever is
@@ -5761,11 +6431,25 @@ fn handle_chat_stream(stream: &mut TcpStream, st: &Shared, req: &WriteReq, cfg: 
     let mut msgs: Vec<BMsg> = vec![BMsg {
         msg: serde_json::json!({"role": "system", "content": system.clone()}),
         group: 0,
-        pinned: true,
+        pinned: true, stub: false,
         tokens: count_tokens(llama_port, &system) + PER_MSG_OVERHEAD,
     }];
+    // Tool results from earlier turns are the biggest drain on the window:
+    // every file read is resent in full on every later turn. Keep one only
+    // while it is relevant to the new question; otherwise it is replaced by a
+    // one-line note of what was called, and the model calls again if it
+    // needs the content. Results older than the previous turn are always
+    // replaced, so the history's bytes stop changing once a turn ages out
+    // and the prefix cache keeps hitting.
+    let compact = compact_plan(&req.messages);
+    // The read ledger tells the model "already shown above" on a re-read.
+    // After compaction that can be false, so it only spans the current turn.
+    {
+        let mut s = st.lock().unwrap();
+        for led in s.files.values_mut() { led.read.clear(); }
+    }
     let mut group = 0u32;
-    for m in &req.messages {
+    for (mi, m) in req.messages.iter().enumerate() {
         if m.role != "user" && m.role != "assistant" && m.role != "tool" { continue; }
         // Every user turn opens an exchange; assistant replies and tool
         // rounds join the question they answer, so eviction drops exchanges
@@ -5776,7 +6460,10 @@ fn handle_chat_stream(stream: &mut TcpStream, st: &Shared, req: &WriteReq, cfg: 
         if group == 0 { continue; }
         // sanitize_specials is idempotent, so re-sanitizing resent history
         // never changes bytes — the KV prefix stays stable across turns.
-        let content = sanitize_specials(&m.content);
+        let content = match compact.get(&mi) {
+            Some(stub) => stub.clone(),
+            None => sanitize_specials(&m.content),
+        };
         let mut tokens = count_tokens(llama_port, &content) + PER_MSG_OVERHEAD;
         let mut msg = serde_json::json!({"role": m.role, "content": content});
         // Tool round-trip: forwarded VERBATIM (see ChatMsg) — tool_calls are
@@ -5788,7 +6475,7 @@ fn handle_chat_stream(stream: &mut TcpStream, st: &Shared, req: &WriteReq, cfg: 
         if let Some(id) = &m.tool_call_id {
             msg["tool_call_id"] = serde_json::json!(id);
         }
-        msgs.push(BMsg { msg, group, pinned: false, tokens });
+        msgs.push(BMsg { msg, group, pinned: false, stub: false, tokens });
     }
     // Pin the newest question — eviction may never drop the turn being answered.
     if let Some(last) = msgs.last_mut() {
@@ -5818,11 +6505,26 @@ fn handle_chat_stream(stream: &mut TcpStream, st: &Shared, req: &WriteReq, cfg: 
         msgs.push(BMsg {
             msg: serde_json::json!({"role": "user", "content": content}),
             group,
-            pinned: true,
+            pinned: true, stub: false,
             tokens,
         });
     }
     let rag_msgs = !rag_tail.is_empty() && group > 0;
+
+    // Tool declarations render into the system prefix (~760-1150 tokens);
+    // they were never budgeted, so an agentic thread overran the window by
+    // that much before eviction noticed. Declared once per turn here, reused
+    // by the loop below.
+    let tool_specs: Option<(serde_json::Value, bool)> = tool_rt.as_ref().map(|rt| {
+        let rag_available = {
+            let s = st.lock().unwrap();
+            s.rag.cfg.enabled && (s.rag.domain_count("code") + s.rag.domain_count("text")) > 0
+        };
+        (rt.tool_specs(cfg.preset.slim_tools, rag_available), rag_available)
+    });
+    if let Some((specs, _)) = &tool_specs {
+        msgs[0].tokens += count_tokens(llama_port, &specs.to_string());
+    }
 
     let reserve = if tool_rt.is_some() { FINAL_RESERVE } else { OUTPUT_RESERVE };
     let groups_evicted = evict_to_fit(&mut msgs, model_ctx, reserve + PROMPT_TAIL);
@@ -5837,7 +6539,7 @@ fn handle_chat_stream(stream: &mut TcpStream, st: &Shared, req: &WriteReq, cfg: 
         return;
     }
 
-    let turns_kept = msgs.len() - 1 - rag_msgs as usize;
+    let turns_kept = msgs.iter().filter(|m| !m.stub).count() - 1 - rag_msgs as usize;
     let turns_total = req.messages.iter()
         .filter(|m| m.role == "user" || m.role == "assistant").count();
 
@@ -5860,7 +6562,7 @@ fn handle_chat_stream(stream: &mut TcpStream, st: &Shared, req: &WriteReq, cfg: 
         let mut llama_req = serde_json::json!({
             "model": "local",
             "messages": messages,
-            "max_tokens": max_tokens,
+            "max_tokens": max_tokens.min(cfg.max_reply_tokens),
             "temperature": cfg.temp,
             "top_k": cfg.top_k,
             "top_p": cfg.top_p,
@@ -5892,11 +6594,7 @@ fn handle_chat_stream(stream: &mut TcpStream, st: &Shared, req: &WriteReq, cfg: 
     let fs_only = cfg.preset.slim_tools;
     // Declared only when something is actually indexed; indexing mid-thread
     // changes the declaration and costs one re-prefill, which is fine.
-    let rag_available = {
-        let s = st.lock().unwrap();
-        s.rag.cfg.enabled && (s.rag.domain_count("code") + s.rag.domain_count("text")) > 0
-    };
-    let specs = rt.tool_specs(fs_only, rag_available);
+    let (specs, rag_available) = tool_specs.unwrap_or((serde_json::json!([]), false));
     let t0 = Instant::now();
     let mut total_tokens = 0u64;
     let mut tool_rounds = 0usize;
@@ -5904,6 +6602,15 @@ fn handle_chat_stream(stream: &mut TcpStream, st: &Shared, req: &WriteReq, cfg: 
     let mut final_round = false;
     let mut next_group = group + 1;
     let mut completed = false;
+    // Set for the round after an empty reply: thinking is switched off for
+    // that one request so the answer has to land in visible content.
+    let mut no_think_round = false;
+    // Set for the round after a malformed tool attempt: tool_choice becomes
+    // "required" for that one request, so llama-server's grammar constrains
+    // the output to a valid call instead of hoping the model gets the
+    // format right unaided. Qwen2.5-Coder-7B wrote ```xml {{"name": ...}}```
+    // on every attempt under "auto" and a correct call under "required".
+    let mut force_tool_round = false;
 
     loop {
         let evicted = evict_to_fit(&mut msgs, model_ctx, FINAL_RESERVE + PROMPT_TAIL);
@@ -5912,13 +6619,38 @@ fn handle_chat_stream(stream: &mut TcpStream, st: &Shared, req: &WriteReq, cfg: 
                 "notice": format!("dropped {evicted} older exchange(s) to fit the context window")
             }));
         }
-        let reply_budget = model_ctx.saturating_sub(bmsg_total(&msgs) + PROMPT_TAIL);
-        if reply_budget < MIN_REPLY_ROOM {
+        let window_budget = model_ctx.saturating_sub(bmsg_total(&msgs) + PROMPT_TAIL);
+        if window_budget < MIN_REPLY_ROOM {
             send_sse(stream, &serde_json::json!({
                 "error": "context window exhausted mid-turn — start a new chat"
             }));
             break;
         }
+        // Turn budget spent: stop offering tools and ask for the answer, with
+        // whatever room the turn has left (but never less than the final
+        // answer's reserve — cutting the answer short wastes the whole turn).
+        if !final_round && total_tokens >= cfg.max_turn_tokens {
+            for m in msgs.iter_mut().filter(|m| m.group + 1 == next_group) {
+                m.pinned = true;
+            }
+            let directive = "The generation budget for this turn is spent — answer the user's \
+                             question now from the tool results above. Do not call any more tools.";
+            send_sse(stream, &serde_json::json!({"notice": format!(
+                "turn budget of {} tokens spent — asking for the answer", cfg.max_turn_tokens
+            )}));
+            let g = next_group;
+            next_group += 1;
+            msgs.push(BMsg {
+                msg: serde_json::json!({"role": "user", "content": directive}),
+                group: g,
+                pinned: true, stub: false,
+                tokens: count_tokens(llama_port, directive) + PER_MSG_OVERHEAD,
+            });
+            final_round = true;
+            continue;
+        }
+        let reply_budget = window_budget.min(cfg.max_reply_tokens);
+        let cap_binds = reply_budget < window_budget;
 
         let mut llama_req = serde_json::json!({
             "model": "local",
@@ -5934,9 +6666,17 @@ fn handle_chat_stream(stream: &mut TcpStream, st: &Shared, req: &WriteReq, cfg: 
             // "none" suppresses calls while rendering a byte-identical prompt
             // (verified against build 9870) — the forced final round keeps the
             // KV prefix, where omitting `tools` would re-prefill everything.
-            "tool_choice": if final_round { "none" } else { "auto" },
+            "tool_choice": if final_round { "none" } else if force_tool_round { "required" } else { "auto" },
         });
+        force_tool_round = false;
         if let Some(kw) = effort_kwargs(&cfg) {
+            llama_req["chat_template_kwargs"] = kw;
+        }
+        if no_think_round {
+            no_think_round = false;
+            let kw = llama_req["chat_template_kwargs"].as_object().cloned().unwrap_or_default();
+            let mut kw = serde_json::Value::Object(kw);
+            kw["enable_thinking"] = serde_json::json!(false);
             llama_req["chat_template_kwargs"] = kw;
         }
 
@@ -5950,8 +6690,55 @@ fn handle_chat_stream(stream: &mut TcpStream, st: &Shared, req: &WriteReq, cfg: 
         };
         total_tokens += rr.token_count;
         let truncated = rr.finish_reason.as_deref() == Some("length");
+        let looping = rr.finish_reason.as_deref() == Some("repetition");
+        // Cut by the per-reply cap rather than the window: dropping an older
+        // exchange buys nothing, the reply itself has to get smaller.
+        let cut_by_cap = truncated && cap_binds;
+
+        // A call written as bare JSON is still a call. Stored as a proper
+        // tool_calls message with empty content, so the thread does not teach
+        // the model that JSON-in-prose is how tools get used.
+        let mut rr = rr;
+        if !final_round && rr.tool_calls.is_empty() {
+            let recovered = recover_tool_calls(&rr.content);
+            if !recovered.is_empty() {
+                send_sse(stream, &serde_json::json!({
+                    "notice": format!("recovered {} tool call(s) the model wrote as plain JSON", recovered.len())
+                }));
+                rr.tool_calls = recovered;
+                rr.content = String::new();
+            }
+        }
 
         if final_round || rr.tool_calls.is_empty() {
+            // Looping or cut by the reply cap: tell the model what happened
+            // and what to do differently. A blind retry reproduces the same
+            // reply; evicting history does not shrink it.
+            if !final_round && (looping || cut_by_cap) && corrective_rounds < MAX_CORRECTIVE_ROUNDS {
+                corrective_rounds += 1;
+                let (notice, ask) = if looping {
+                    ("stopped: the reply had started repeating itself — asking for a direct answer",
+                     "Your last reply started repeating the same text and was stopped. Do not \
+                      restate a plan. Either make the single next tool call, or give the answer \
+                      concisely.".to_string())
+                } else {
+                    ("reply hit the per-reply token limit — asking for smaller steps",
+                     format!("Your last reply hit the {}-token limit for one reply and was cut \
+                      off. Work in smaller steps: one tool call at a time, edit_file or \
+                      regex_replace for changes instead of rewriting whole files, and keep \
+                      thinking short.", reply_budget))
+                };
+                send_sse(stream, &serde_json::json!({"notice": notice}));
+                let g = next_group;
+                next_group += 1;
+                msgs.push(BMsg {
+                    msg: serde_json::json!({"role": "user", "content": ask}),
+                    group: g,
+                    pinned: false, stub: false,
+                    tokens: count_tokens(llama_port, &ask) + PER_MSG_OVERHEAD,
+                });
+                continue;
+            }
             if !final_round
                 && looks_like_tool_attempt(&rr.content)
                 && corrective_rounds < MAX_CORRECTIVE_ROUNDS
@@ -5973,17 +6760,48 @@ fn handle_chat_stream(stream: &mut TcpStream, st: &Shared, req: &WriteReq, cfg: 
                 let ask = "Your last reply tried to call a tool, but no valid tool call \
                            could be parsed from it. Re-emit it as ONE valid call using \
                            the provided tools — nothing else.";
+                force_tool_round = true;
                 let g = next_group;
                 next_group += 1;
                 for (role, text) in [("assistant", echo.as_str()), ("user", ask)] {
                     msgs.push(BMsg {
                         msg: serde_json::json!({"role": role, "content": text}),
                         group: g,
-                        pinned: false,
+                        pinned: false, stub: false,
                         tokens: count_tokens(llama_port, text) + PER_MSG_OVERHEAD,
                     });
                 }
                 continue;
+            }
+            // No visible answer. Seen on the 9B after tool results: the model
+            // writes the whole answer inside an unclosed think block, so the
+            // reasoning parser keeps all of it and content is empty. Ask once
+            // more with thinking off for that request; bounded with the other
+            // corrective rounds.
+            if !final_round && rr.content.trim().is_empty() && corrective_rounds < MAX_CORRECTIVE_ROUNDS {
+                corrective_rounds += 1;
+                no_think_round = true;
+                let ask = if rr.reasoning.trim().is_empty() {
+                    "Your last reply was empty. Answer the user's question now, in plain text."
+                } else {
+                    "Your last reply contained only thinking and no visible answer. \
+                     Write the answer itself now, outside of thinking."
+                };
+                send_sse(stream, &serde_json::json!({"notice": "reply had no visible answer — asking again with thinking off"}));
+                let g = next_group;
+                next_group += 1;
+                msgs.push(BMsg {
+                    msg: serde_json::json!({"role": "user", "content": ask}),
+                    group: g,
+                    pinned: false, stub: false,
+                    tokens: count_tokens(llama_port, ask) + PER_MSG_OVERHEAD,
+                });
+                continue;
+            }
+            if looping {
+                send_sse(stream, &serde_json::json!({"notice": "stopped: the reply had started repeating itself"}));
+            } else if truncated {
+                send_sse(stream, &serde_json::json!({"notice": format!("stopped at the {reply_budget}-token reply limit")}));
             }
             // Final answer. The client stores it from this event (not from
             // accumulated token deltas) so history round-trips byte-exactly.
@@ -6010,7 +6828,7 @@ fn handle_chat_stream(stream: &mut TcpStream, st: &Shared, req: &WriteReq, cfg: 
         let asst_tokens = count_tokens(llama_port, &rr.content)
             + count_tokens(llama_port, &serde_json::Value::from(tc_json.clone()).to_string())
             + PER_MSG_OVERHEAD;
-        msgs.push(BMsg { msg: asst_msg.clone(), group: g, pinned: false, tokens: asst_tokens });
+        msgs.push(BMsg { msg: asst_msg.clone(), group: g, pinned: false, stub: false, tokens: asst_tokens });
         send_sse(stream, &serde_json::json!({"history": asst_msg}));
 
         let mut ctx_exhausted = false;
@@ -6027,7 +6845,13 @@ fn handle_chat_stream(stream: &mut TcpStream, st: &Shared, req: &WriteReq, cfg: 
             // A declaration list is not a boundary: a model can hallucinate a
             // tool it was never offered, and on the slim tiers the exec tools
             // exist in the runtime but were not declared — refuse them.
-            let result = if c.name == "rag_search" {
+            let result = if c.name == "outline_file" {
+                let chunker = { st.lock().unwrap().rag.cfg.chunker_tool.clone() };
+                match workspace.as_deref() {
+                    Some(root) => outline_file(root, &chunker, &args),
+                    None => tools::ToolResult::err("error: outline_file needs a workspace".into()),
+                }
+            } else if c.name == "rag_search" {
                 if rag_available {
                     run_rag_search(st, &args)
                 } else {
@@ -6035,6 +6859,11 @@ fn handle_chat_stream(stream: &mut TcpStream, st: &Shared, req: &WriteReq, cfg: 
                         "error: rag_search is not available — nothing is indexed.".into(),
                     )
                 }
+            } else if !fs_only && tools::is_script_tool(&c.name) && !specs_declare(&specs, &c.name) {
+                tools::ToolResult::err(format!(
+                    "error: '{}' is not enabled. Use the built-in file tools; run_bash for builds, tests and git.",
+                    c.name
+                ))
             } else if fs_only && !tools::is_fs_tool(&c.name) {
                 tools::ToolResult::err(format!(
                     "error: '{}' is not available in this configuration — \
@@ -6096,7 +6925,7 @@ fn handle_chat_stream(stream: &mut TcpStream, st: &Shared, req: &WriteReq, cfg: 
                 tokens: count_tokens(llama_port, &body) + PER_MSG_OVERHEAD,
                 msg: tool_msg.clone(),
                 group: g,
-                pinned: false,
+                pinned: false, stub: false,
             });
             send_sse(stream, &serde_json::json!({"history": tool_msg}));
         }
@@ -6114,7 +6943,7 @@ fn handle_chat_stream(stream: &mut TcpStream, st: &Shared, req: &WriteReq, cfg: 
             msgs.push(BMsg {
                 msg: serde_json::json!({"role": "user", "content": directive}),
                 group: g,
-                pinned: true,
+                pinned: true, stub: false,
                 tokens: count_tokens(llama_port, directive) + PER_MSG_OVERHEAD,
             });
             final_round = true;

@@ -115,6 +115,11 @@ LANG_BY_EXT = {
     "go": "go",
     "c": "c", "h": "c",
     "cpp": "c++", "cc": "c++", "cxx": "c++", "hpp": "c++", "hh": "c++",
+    "inl": "c++", "ipp": "c++", "tpp": "c++",
+    # Shader languages are C-family: braces, // and /* */ comments, and
+    # `type name(args) {` functions — the C++ rules chunk them correctly.
+    "slang": "c++", "hlsl": "c++", "glsl": "c++", "vert": "c++", "frag": "c++",
+    "comp": "c++", "geom": "c++", "tesc": "c++", "tese": "c++", "mesh": "c++", "task": "c++",
     "java": "java",
     "kt": "kotlin", "kts": "kotlin",
     "lua": "lua", "zig": "zig",
@@ -200,14 +205,21 @@ def _build_keywords():
     # ── C / C++ ─────────────────────────────────────
     for lang in ("c", "c++"):
         _KW[lang] = [
-            (re.compile(r'^(?:typedef\s+)?struct\s+(\w+)'), "struct"),
-            (re.compile(r'^(?:typedef\s+)?enum\s+(\w+)'), "enum"),
-            (re.compile(r'^(?:typedef\s+)?union\s+(\w+)'), "union"),
-            (re.compile(r'^class\s+(\w+)'), "class"),
-            (re.compile(r'^namespace\s+(\w+)'), "namespace"),
-            (re.compile(r'^template\s*<'), "template"),
-            # Function: return_type name( — must not end with ;
-            (re.compile(r'^(?:static\s+|inline\s+|extern\s+)*(?:[\w:*&<>,\s]+)\s+(\w+)\s*\([^;]*$'), "function"),
+            # Leading whitespace allowed: namespace bodies are often indented.
+            (re.compile(r'^\s*(?:typedef\s+)?struct\s+(?:\w+\s+)?(\w+)\s*(?:final\s*)?(?::[^;{]*)?\{?\s*$'), "struct"),
+            (re.compile(r'^\s*(?:typedef\s+)?enum\s+(?:class\s+|struct\s+)?(\w+)'), "enum"),
+            (re.compile(r'^\s*(?:typedef\s+)?union\s+(\w+)'), "union"),
+            (re.compile(r'^\s*class\s+(?:\w+\s+)?(\w+)\s*(?:final\s*)?(?::[^;{]*)?\{?\s*$'), "class"),
+            (re.compile(r'^\s*namespace\s+([\w:]+)'), "namespace"),
+            (re.compile(r'^\s*template\s*<'), "template"),
+            # Function definition: `ret name(` or `ret Class::name(`, the
+            # line not ending a declaration. Statements that look the same
+            # (`return f(`, `else if (`) are excluded by the lookaheads, and
+            # the parser additionally requires a `{` before any `;`.
+            (re.compile(r'^\s*(?!(?:return|co_return|throw|else|case|goto|new|delete|using|typedef|if|for|while|switch|do)\b)'
+                        r'(?:(?:static|inline|extern|constexpr|consteval|virtual|explicit|friend|\[\[[^\]]*\]\])\s+)*'
+                        r'[\w:*&<>,\s]*?[\w>*&]\s*[\s*&]\s*'
+                        r'(?!(?:if|for|while|switch|return|sizeof|catch|alignof|decltype)\b)((?:[\w~]+::)*~?\w+)\s*\([^;]*$'), "function"),
         ]
     # ── Java ────────────────────────────────────────
     _KW["java"] = [
@@ -245,7 +257,11 @@ _build_keywords()
 
 def detect_language(filename: str, given: str = "") -> str:
     if given and given.lower() not in ("", "auto", "unknown"):
-        return given.lower()
+        # Callers pass extension-style tags ("cpp", "rs", "py"); the rules are
+        # keyed by language ("c++", "rust", "python"). Without this mapping a
+        # file tagged "cpp" matched no rules at all and chunked as one blob.
+        g = given.lower()
+        return LANG_BY_EXT.get(g, g)
     ext = filename.rsplit(".", 1)[-1].lower() if "." in filename else ""
     return LANG_BY_EXT.get(ext, "text")
 
@@ -609,6 +625,23 @@ def _parse_brace_scopes(root: ScopeNode, infos: List[LineInfo],
         if matched_type is None:
             i += 1
             continue
+
+        # C-family: a function or type header must reach `{` before `;` —
+        # otherwise it is a declaration or a call, and opening a scope for it
+        # would swallow everything up to the next brace.
+        if lang in ("c", "c++") and matched_type in ("function", "struct", "class", "union"):
+            opens = False
+            for k in range(i, min(i + 6, n)):
+                eff = infos[k].effective
+                b, sc = eff.find('{'), eff.find(';')
+                if b >= 0 and (sc < 0 or b < sc):
+                    opens = True
+                    break
+                if sc >= 0:
+                    break
+            if not opens:
+                i += 1
+                continue
 
         # ── Doc comments / decorators above the keyword ──────────
         doc_start = i

@@ -1456,3 +1456,24 @@ pre.code-block {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+
+/* Reasoning stream: open while generating, collapsed once stored. */
+.chat-body .thinking {
+  margin: 0 0 8px;
+  font-size: 0.85em;
+  opacity: 0.8;
+}
+.chat-body .thinking summary {
+  cursor: pointer;
+  user-select: none;
+  color: var(--muted, #888);
+}
+.chat-body .thinking pre {
+  white-space: pre-wrap;
+  max-height: 14em;
+  overflow: auto;
+  margin: 4px 0 0;
+  padding: 6px 8px;
+  border-left: 2px solid var(--muted, #888);
+  font-family: inherit;
+}

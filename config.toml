@@ -25,6 +25,13 @@ kv_cache = "q4_0"        # KV-cache quantization: "q8_0" | "q4_0" | "f16" | ""
                          # the 9B: q8_0 costs 0.0175 MiB/token, q4_0 0.0094 —
                          # q4_0 roughly doubles the context that fits. Needle
                          # recall over a ~21k-token prompt was 3/3 on both.
+                         #
+                         # q4_0 is honoured for HYBRID models only (Qwen3.5/3.6:
+                         # a KV cache on a few attention layers, recurrent state
+                         # elsewhere). A conventional transformer is launched at
+                         # q8_0 instead: measured 2026-10-16, Qwen2.5-Coder-7B
+                         # at q4_0 answered "WenII uses C++ to for AI++" to a
+                         # RAII question, and was fine at q8_0 and f16.
 
 [server]
 port = 8090
@@ -35,22 +42,46 @@ port = 8079
 startup_timeout = 120
 cache_reuse = 256        # --cache-reuse: min KV chunk (tokens) to salvage via
                          # cache shift after an edit mid-prompt; 0 = off.
+                         # Not passed for hybrid attention/SSM models (Qwen3.5,
+                         # Qwen3.6, Qwen3-Next): llama.cpp cannot shift their
+                         # recurrent state and refuses the flag at load.
                          # Verified on build 9870 with q8_0 KV + flash-attn:
                          # exact-prefix reuse works, and shifted-chunk salvage
                          # too (a 272-token RAG block moving position cost only
                          # 227 tokens of re-prefill for the whole turn).
+max_reply_tokens = 8192  # Most tokens ONE generation may produce, thinking
+                         # included: a chat reply or one tool-loop round. Was
+                         # "whatever the window has left"; a looping model then
+                         # spent 30k tokens and twelve minutes in one round.
+                         # Replies that also start repeating a 200-byte block
+                         # four times are stopped early regardless.
+max_turn_tokens = 32768  # Most tokens one user turn may generate across all
+                         # its tool rounds. Past it, tools are withdrawn and
+                         # the model is asked to answer from what it has.
 
 # ── Tools
 # Agentic tool execution — runs model-generated code locally, on purpose.
-# workspace roots the filesystem tools (read/write/edit/list/glob/grep) and is
-# the working directory for run_bash/run_python; empty = fs tools refuse.
+# workspace roots the filesystem tools and is the working directory for
+# run_bash; empty = fs tools refuse.
+#
+# The file tools are in-process Rust and cover all file work: read_file,
+# write_file (create only), edit_file (exact text), regex_replace (one match,
+# or all=true for every match across a file or tree; literal, dry_run),
+# move_file (never overwrites), delete_file (moves to data/trash), list_dir,
+# glob_files, grep_files. run_bash is for builds, tests and git: shell
+# commands that read, search, edit, move or delete files are refused with the
+# built-in to use instead.
 # bash: optional bash path; else Git Bash is autodetected (bare "bash" on
 # Windows hits the System32 WSL relay, which fails without a distro).
 #
-# The declared tool set follows the [hardware] tier: "8GB" declares all ten
-# tools (~1150 tokens of system prefix, one-time per conversation); "4GB" and
-# "cpu" declare the six filesystem tools only (~760 tokens), and the exec
-# tools (run_bash/run_python/save_tool/run_tool) are refused if called.
+# The declared tool set follows the [hardware] tier: "8GB" declares the nine
+# file tools plus run_bash; "4GB" and "cpu" declare the file tools only, and
+# anything else is refused if called.
+#
+# script_tools adds run_python, save_tool and run_tool. Off by default: offered
+# a scripting escape hatch, a small model writes a script for work a built-in
+# already does, without the built-ins' checks. run_python refuses scripts
+# that write, delete, move or walk files even when enabled.
 #
 # The tier also caps reasoning_effort (see [defaults] below), since the
 # stronger modes spend their budget on thinking tokens the smaller windows
@@ -58,26 +89,28 @@ cache_reuse = 256        # --cache-reuse: min KV chunk (tokens) to salvage via
 
 [tools]
 enabled = true
-workspace = ""
+workspace = "/home/nate/Documents/Code/cpp-mastery"
 bash = ""
+script_tools = false
 
 # ── Defaults
 [defaults]
-model = "Qwen3.5-9B-abliterated-Q4_K_M.gguf"   # must match a filename in models_dir exactly
+model = "Qwen3.5-9B-The-Defiant-Fable-Uncnr-Heretic-NEO-MAX-MTP-Q4_K_M.gguf"   # must match a filename in models_dir exactly
 models_dir = "models"
 temperature = 0.7
 top_k = 40
 top_p = 0.9
 repeat_penalty = 1.1
-reasoning_effort = ""   # fallback for models that declare none; "" = leave the
-                        # model on its own built-in default.
+reasoning_effort = "medium"   # fallback for models that declare none. Medium
+                              # by default: xhigh thinks at length before every
+                              # tool call, which multiplies agentic turn time.
 
 # ── Embed Server
 # A second llama-server process dedicated to embeddings. GPU offload and context are derived
 # from the [hardware] tier; only the model, port, and retrieval prefixes are set here.
 
 [embed]
-enabled = true
+enabled = true    # retrieval is on by default; needs the model below in models/
 model = "Qwen3-Embedding-0.6B-Q8_0.gguf"
 port = 8078
 gpu_layers = -1          # -1 = follow the [hardware] tier (CPU on 8GB and below).
@@ -143,8 +176,8 @@ repeat_penalty = 1.1
 filename = "qwen2.5-coder-7b-instruct-q4_k_m.gguf"
 name = "Qwen2.5 Coder 7B Instruct (Q4_K_M)"
 family = "qwen"
-gpu_layers = 16
-context_size = 32768
+gpu_layers = 99          # full offload: 4.7 GB of weights leaves ~2.5 GB for KV on 8 GB
+context_size = 32768     # the model's native window (128k needs YaRN, not enabled here)
 temperature = 0.7
 top_k = 40
 top_p = 0.9
@@ -203,8 +236,8 @@ repeat_penalty = 1.0
 # Switching to an instruct ("i"-prefixed) effort? Their instruct numbers are
 # temperature = 0.7, top_p = 0.80, top_k = 20.
 [[models]]
-filename = "Qwen3.5-9B-abliterated-Q4_K_M.gguf"
-name = "Qwen3.5 9B Abliterated (Q4_K_M)"
+filename = "Qwen3.5-9B-The-Defiant-Fable-Uncnr-Heretic-NEO-MAX-MTP-Q4_K_M.gguf"
+name = "Qwen3.5 9B Defiant NEO-MAX MTP (Q4_K_M)"
 family = "qwen"
 gpu_layers = 99
 context_size = 262144    # the model's real ceiling, straight from the GGUF
@@ -226,5 +259,10 @@ temperature = 1.0
 top_k = 20
 top_p = 0.95
 repeat_penalty = 1.0
-reasoning_effort = "xhigh"
+reasoning_effort = "medium"
+# MTP self-speculation with the model's own prediction head (the blk.32.nextn
+# tensors). Measured 2026-10-25, CUDA, code generation at temperature 0:
+# 45 -> 74 tok/s, 82% of drafted tokens accepted, +528 MiB VRAM at 32k ctx.
+# n-gram speculation gained nothing on the same prompt.
+spec_type = "draft-mtp"
 
