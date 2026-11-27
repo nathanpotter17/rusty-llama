@@ -140,6 +140,11 @@ impl Default for LlamaCfg {
 }
 
 const DEFAULT_MAX_REPLY_TOKENS: u32 = 8192;
+/// Seconds a single query embedding may take before retrieval is skipped.
+/// One query embeds in well under a second even on the CPU; over the limit
+/// means the embed server is busy indexing, and the turn should go ahead
+/// without retrieval rather than stall (it waited 60 s before).
+const QUERY_EMBED_TIMEOUT_SECS: u64 = 8;
 /// VRAM held back for an MTP prediction head (see plan_and_apply_launch).
 const MTP_RESERVE_MIB: u64 = 700;
 const DEFAULT_MAX_TURN_TOKENS: u32 = 32768;
@@ -1414,7 +1419,7 @@ fn rag_retrieve(st: &Shared, query: &str, limit: usize) -> Result<Vec<(String, S
         ("text", TEXT_QUERY_PREFIX, text_n),
     ] {
         if n == 0 { continue; }
-        let qv = get_embedding(&endpoint, query, prefix)?;
+        let qv = get_query_embedding(&endpoint, query, prefix)?;
         let s = st.lock().unwrap();
         hits.extend(s.rag.search_local(&qv, limit, query, domain));
     }
@@ -1501,6 +1506,62 @@ mod budget_tests {
 
     fn m(role: &str, group: u32, pinned: bool, tokens: u64) -> BMsg {
         BMsg { msg: json!({"role": role, "content": ""}), group, pinned, stub: false, tokens }
+    }
+
+    #[test]
+    fn oversized_chunks_split_to_fit_the_embed_budget() {
+        // 150 lines of ~70 bytes: about 3500 tokens at 3 bytes per token,
+        // like the vke-cpp chunks the 2048-token embed slot refused.
+        let body: Vec<String> = (0..150)
+            .map(|i| format!("    constexpr uint32_t kTableEntry{i:03} = make_entry({i}, {i}u, kFlags);"))
+            .collect();
+        let header = "File: a/b.h | Language: C++ | Type: function (part 2/2) | Block: F | Lines: 78-227 | Contains: code";
+        let big = Chunk {
+            source: "a/b.h:function:F:12-227[2/2]".into(),
+            text: format!("{header}\n{}", body.join("\n")),
+            kind: "block_part".into(),
+            file: "a/b.h".into(),
+        };
+        let small = Chunk { source: "a/b.h:preamble:1-9".into(), text: "File: a/b.h | Lines: 1-9\n#pragma once".into(),
+                            kind: "block".into(), file: "a/b.h".into() };
+        let count = |t: &str| t.len() / 3;
+        let budget = embed_token_budget(4096, 2, "");
+        assert_eq!(budget, 2016);
+        let (out, split) = fit_chunks_to_budget(vec![small, big], budget, &count);
+        assert_eq!(split, 1);
+        assert_eq!(out[0].source, "a/b.h:preamble:1-9");
+        let pieces = &out[1..];
+        assert!(pieces.len() >= 2);
+        // Every piece fits, keeps the header, and the pieces tile 78..=227.
+        let mut next = 78;
+        for p in pieces {
+            assert!(count(&p.text) <= budget, "{} too big", p.source);
+            assert!(p.text.starts_with("File: a/b.h"));
+            let (s, e) = p.source.rsplit_once(':').unwrap().1.split_once('-').unwrap();
+            let (s, e): (usize, usize) = (s.parse().unwrap(), e.parse().unwrap());
+            assert_eq!(s, next);
+            assert!(p.source.starts_with("a/b.h:function:F:"));
+            assert!(p.text.contains(&format!("Lines: {s}-{e}")));
+            assert!(p.text.contains(&format!("kTableEntry{:03} ", s - 78)));
+            next = e + 1;
+        }
+        assert_eq!(next, 228);
+
+        // One line longer than the budget is cut by bytes.
+        let line = Chunk { source: "x.js:1-1".into(), text: "y".repeat(20_000), kind: "block".into(), file: "x.js".into() };
+        let (out, _) = fit_chunks_to_budget(vec![line], budget, &|t: &str| t.len());
+        assert!(out.len() >= 10 && out.iter().all(|c| c.text.len() <= budget));
+        assert_eq!(out.iter().map(|c| c.text.len()).sum::<usize>(), 20_000);
+    }
+
+    #[test]
+    fn shaders_and_cpp_variants_index_as_code() {
+        for f in ["ddgi.slang", "lit.hlsl", "post.frag", "a.glsl", "x.inl", "vk_frame.cpp", "rhi.h", "main.rs"] {
+            assert_eq!(lang_domain(ext_lang(f)), "code", "{f}");
+        }
+        for f in ["README.md", "notes.txt", "settings.ini"] {
+            assert_eq!(lang_domain(ext_lang(f)), "text", "{f}");
+        }
     }
 
     #[test]
@@ -1874,7 +1935,18 @@ fn parse_endpoint(endpoint: &str) -> Result<(&str, u16, String), String> {
     Ok((host, port, path.to_string()))
 }
 
+/// Embedding for a search query: a short timeout (see QUERY_EMBED_TIMEOUT_SECS).
+fn get_query_embedding(endpoint: &str, text: &str, prefix: &str) -> Result<Vec<f32>, String> {
+    embed_one(endpoint, text, prefix, QUERY_EMBED_TIMEOUT_SECS)
+        .map_err(|e| format!("embedding server busy, retrieval skipped this turn ({e})"))
+}
+
+/// Embedding for indexing: one large chunk on the CPU can take seconds.
 fn get_embedding(endpoint: &str, text: &str, prefix: &str) -> Result<Vec<f32>, String> {
+    embed_one(endpoint, text, prefix, 120)
+}
+
+fn embed_one(endpoint: &str, text: &str, prefix: &str, timeout_secs: u64) -> Result<Vec<f32>, String> {
     let input = if prefix.is_empty() {
         text.to_string()
     } else {
@@ -1886,7 +1958,7 @@ fn get_embedding(endpoint: &str, text: &str, prefix: &str) -> Result<Vec<f32>, S
         "model": "local"
     });
     let body_str = req_body.to_string();
-    let resp_body = http_post_json(host, port, &path, &body_str, 60)?;
+    let resp_body = http_post_json(host, port, &path, &body_str, timeout_secs)?;
     let resp: serde_json::Value = serde_json::from_str(&resp_body)
         .map_err(|e| format!("parse: {e} — body: {}", prefix_at_boundary(&resp_body, 200)))?;
     parse_single_embedding(&resp)
@@ -1904,12 +1976,16 @@ fn get_embedding(endpoint: &str, text: &str, prefix: &str) -> Result<Vec<f32>, S
 const EMBED_BATCH_CHUNK: usize = 64;
 
 /// Embed every text, in bounded sub-batches.
-fn get_embeddings_batch(endpoint: &str, texts: &[&str], prefix: &str) -> Result<Vec<Vec<f32>>, String> {
+///
+/// A slot is `None` when the server rejected that one text: one bad chunk
+/// used to fail the whole file, which on vke-cpp silently left 32 of 140
+/// files out of the index.
+fn get_embeddings_batch(endpoint: &str, texts: &[&str], prefix: &str) -> Result<Vec<Option<Vec<f32>>>, String> {
     if texts.is_empty() { return Ok(Vec::new()); }
     if texts.len() <= EMBED_BATCH_CHUNK {
         return embed_one_batch(endpoint, texts, prefix);
     }
-    let mut out: Vec<Vec<f32>> = Vec::with_capacity(texts.len());
+    let mut out: Vec<Option<Vec<f32>>> = Vec::with_capacity(texts.len());
     let t0 = Instant::now();
     for group in texts.chunks(EMBED_BATCH_CHUNK) {
         out.extend(embed_one_batch(endpoint, group, prefix)?);
@@ -1924,11 +2000,12 @@ fn get_embeddings_batch(endpoint: &str, texts: &[&str], prefix: &str) -> Result<
 }
 
 /// One request: { "input": [...], "model": "local" }.
-/// Falls back to sequential requests if the server doesn't support batch input.
-fn embed_one_batch(endpoint: &str, texts: &[&str], prefix: &str) -> Result<Vec<Vec<f32>>, String> {
+/// If the server rejects the batch, embeds one at a time so a single bad
+/// text costs only its own slot.
+fn embed_one_batch(endpoint: &str, texts: &[&str], prefix: &str) -> Result<Vec<Option<Vec<f32>>>, String> {
     if texts.is_empty() { return Ok(Vec::new()); }
     if texts.len() == 1 {
-        return get_embedding(endpoint, texts[0], prefix).map(|v| vec![v]);
+        return get_embedding(endpoint, texts[0], prefix).map(|v| vec![Some(v)]);
     }
     let (host, port, path) = parse_endpoint(endpoint)?;
 
@@ -1953,7 +2030,7 @@ fn embed_one_batch(endpoint: &str, texts: &[&str], prefix: &str) -> Result<Vec<V
             let mut results = Vec::with_capacity(data.len());
             for (i, item) in data.iter().enumerate() {
                 if let Some(arr) = item["embedding"].as_array() {
-                    results.push(arr.iter().filter_map(|v| v.as_f64().map(|f| f as f32)).collect());
+                    results.push(Some(arr.iter().filter_map(|v| v.as_f64().map(|f| f as f32)).collect()));
                 } else {
                     return Err(format!("missing embedding at index {i}"));
                 }
@@ -1962,16 +2039,153 @@ fn embed_one_batch(endpoint: &str, texts: &[&str], prefix: &str) -> Result<Vec<V
         }
     }
 
-    // Batch not supported — fall back to sequential requests.
-    eprintln!("[embed] batch response didn't match, falling back to sequential");
+    // Say why: an error body (one text too long, say) is not the same thing
+    // as a server without batch support, and the log used to call both
+    // "didn't match".
+    match resp["error"]["message"].as_str() {
+        Some(msg) => eprintln!("[embed] batch rejected ({msg}), embedding one at a time"),
+        None => eprintln!("[embed] batch response didn't match, embedding one at a time"),
+    }
     let mut results = Vec::with_capacity(texts.len());
+    let mut first_err: Option<String> = None;
     for (i, text) in texts.iter().enumerate() {
         match get_embedding(endpoint, text, prefix) {
-            Ok(v) => results.push(v),
-            Err(e) => return Err(format!("embedding #{i} failed: {e}")),
+            Ok(v) => results.push(Some(v)),
+            Err(e) => {
+                eprintln!("[embed] skipping text #{i}: {}", prefix_at_boundary(&e, 200));
+                first_err.get_or_insert(e);
+                results.push(None);
+            }
         }
     }
+    // Every text failing means the server is the problem, not the input.
+    if results.iter().all(|r| r.is_none()) {
+        return Err(format!("every embedding failed: {}", first_err.unwrap_or_default()));
+    }
     Ok(results)
+}
+
+// ── Fitting chunks to the embedder ──────────────────────────
+//
+// The chunker caps chunks by lines, but the embed server caps a request by
+// tokens: its context divided across its slots (2048 on an 8 GB tier). 150
+// lines of dense C++ reach 3000 tokens. Oversized chunks are halved at line
+// boundaries until each piece fits, so their content stays searchable.
+
+/// Most tokens one embedding request may carry, prefix included.
+fn embed_token_budget(context_size: u32, parallel_slots: u32, prefix: &str) -> usize {
+    let slot = (context_size / parallel_slots.max(1)) as usize;
+    // A prefix's byte length bounds its token count; 32 covers the special
+    // tokens the server adds around the input.
+    slot.saturating_sub(prefix.len() + 32).max(128)
+}
+
+/// Exact token count from the embed server's tokenizer.
+fn count_tokens_remote(endpoint: &str, text: &str) -> Option<usize> {
+    let (host, port, _) = parse_endpoint(endpoint).ok()?;
+    let body = serde_json::json!({ "content": text }).to_string();
+    let resp = http_post_json(host, port, "/tokenize", &body, 30).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&resp).ok()?;
+    v["tokens"].as_array().map(|a| a.len())
+}
+
+/// "Lines: A-B" inside a chunker metadata header.
+fn header_line_range(header: &str) -> Option<(usize, usize)> {
+    let rest = &header[header.find("Lines: ")? + 7..];
+    let end = rest.find(|c: char| !(c.is_ascii_digit() || c == '-')).unwrap_or(rest.len());
+    let (a, b) = rest[..end].split_once('-')?;
+    Some((a.parse().ok()?, b.parse().ok()?))
+}
+
+/// Split every chunk that exceeds `budget` tokens. Returns the chunks and how
+/// many were split. `count` returns a text's token count.
+fn fit_chunks_to_budget(chunks: Vec<Chunk>, budget: usize,
+                        count: &dyn Fn(&str) -> usize) -> (Vec<Chunk>, usize) {
+    // Every token is at least one byte, so a text no longer than the budget
+    // in bytes fits without asking the tokenizer.
+    let fits = |t: &str| t.len() <= budget || count(t) <= budget;
+    let mut out = Vec::with_capacity(chunks.len());
+    let mut split = 0;
+    for c in chunks {
+        if fits(&c.text) { out.push(c); continue; }
+        split += 1;
+
+        // Keep the metadata header on every piece; it carries the file and
+        // symbol the embedding should associate the code with.
+        let (header, body) = match c.text.split_once('\n') {
+            Some((h, b)) if h.starts_with("File: ") => (Some(h), b),
+            _ => (None, c.text.as_str()),
+        };
+        let first_line = header.and_then(header_line_range).map(|(a, _)| a);
+        let lines: Vec<&str> = body.lines().collect();
+        if lines.is_empty() { out.push(c); continue; }
+        let with_header = |b: &str| match header {
+            Some(h) => format!("{h}\n{b}"),
+            None => b.to_string(),
+        };
+
+        // Pieces as (first line index, last line index exclusive, body).
+        let mut pieces: Vec<(usize, usize, String)> = Vec::new();
+        let mut stack = vec![(0usize, lines.len())];
+        while let Some((lo, hi)) = stack.pop() {
+            let piece = lines[lo..hi].join("\n");
+            if hi - lo > 1 && !fits(&with_header(&piece)) {
+                // Halve by bytes, not lines, so one dense half doesn't need
+                // another round. Pushed in reverse to come off in order.
+                let half = piece.len() / 2;
+                let mut acc = 0;
+                let mut mid = lo + 1;
+                for (i, l) in lines[lo..hi].iter().enumerate() {
+                    acc += l.len() + 1;
+                    if acc >= half { mid = (lo + i + 1).clamp(lo + 1, hi - 1); break; }
+                }
+                stack.push((mid, hi));
+                stack.push((lo, mid));
+            } else if hi - lo == 1 && !fits(&with_header(&piece)) {
+                // One line longer than the budget (minified code, data
+                // tables): cut by bytes, which is guaranteed to fit.
+                let room = budget.saturating_sub(header.map_or(0, |h| h.len() + 1)).max(64);
+                let mut rest = piece.as_str();
+                while !rest.is_empty() {
+                    let mut cut = room.min(rest.len());
+                    while !rest.is_char_boundary(cut) { cut -= 1; }
+                    pieces.push((lo, hi, rest[..cut].to_string()));
+                    rest = &rest[cut..];
+                }
+            } else {
+                pieces.push((lo, hi, piece));
+            }
+        }
+
+        // The source label keeps its ":START-END" tail, which indexed_spans
+        // parses, so it also names the piece's own lines.
+        let base = c.source.as_str();
+        let base = match base.rfind('[') { Some(i) if base.ends_with(']') => &base[..i], _ => base };
+        let base = match base.rsplit_once(':') {
+            Some((head, tail)) if tail.split_once('-')
+                .is_some_and(|(a, b)| a.parse::<usize>().is_ok() && b.parse::<usize>().is_ok()) => head,
+            _ => base,
+        };
+        let n = pieces.len();
+        for (k, (lo, hi, body)) in pieces.into_iter().enumerate() {
+            let (source, head) = match (first_line, header) {
+                (Some(f), Some(h)) => {
+                    let (s, e) = (f + lo, f + hi - 1);
+                    let (a, b) = header_line_range(h).unwrap_or((s, e));
+                    (format!("{base}:{s}-{e}"),
+                     Some(h.replacen(&format!("Lines: {a}-{b}"), &format!("Lines: {s}-{e}"), 1)))
+                }
+                _ => (format!("{} [piece {}/{n}]", c.source, k + 1), header.map(str::to_string)),
+            };
+            out.push(Chunk {
+                source,
+                text: match head { Some(h) => format!("{h}\n{body}"), None => body },
+                kind: "block_part".into(),
+                file: c.file.clone(),
+            });
+        }
+    }
+    (out, split)
 }
 
 fn parse_single_embedding(resp: &serde_json::Value) -> Result<Vec<f32>, String> {
@@ -2568,6 +2782,10 @@ struct RagStore {
     graph: HnswGraph,
     cfg: RagCfg,
     indexed_files: Vec<String>,
+    /// Set during a bulk index: store without rebuilding the graph or saving.
+    /// Rebuilding the whole HNSW graph after each file is quadratic; on
+    /// vke-cpp (172 files, 2781 chunks) it was 155 s of a 4.5 minute index.
+    defer_graph: bool,
 }
 
 /// Query-side BM25 state, computed ONCE per search: tokenized terms, per-term
@@ -2582,7 +2800,7 @@ struct Bm25Query {
 impl RagStore {
     fn new(cfg: RagCfg) -> Self {
         let graph = HnswGraph::new(cfg.hnsw_m, cfg.hnsw_ef_construction);
-        let mut store = Self { chunks: Vec::new(), graph, cfg, indexed_files: Vec::new() };
+        let mut store = Self { chunks: Vec::new(), graph, cfg, indexed_files: Vec::new(), defer_graph: false };
         if let Err(e) = store.load() {
             eprintln!("[rag] load: {e} (starting empty)");
         }
@@ -2617,7 +2835,10 @@ impl RagStore {
         }
 
         let incoming: HashSet<&str> = file_names.iter().map(|s| s.as_str()).collect();
-        self.chunks.retain(|c| c.domain != domain || !incoming.contains(c.file.as_str()));
+        // Every domain, not just this one: a file's domain can change (shaders
+        // moved from "text" to "code"), and stale chunks in the old pool
+        // would keep answering searches with superseded text.
+        self.chunks.retain(|c| !incoming.contains(c.file.as_str()));
         self.chunks.reserve(chunks.len());
         let added = chunks.len();
         for (c, vector) in chunks.into_iter().zip(vectors) {
@@ -2629,6 +2850,12 @@ impl RagStore {
             if !self.indexed_files.contains(&f) { self.indexed_files.push(f); }
         }
 
+        if self.defer_graph {
+            // An empty graph sends search to brute force, which stays correct
+            // while chunk positions shift under a stale graph.
+            self.graph.clear();
+            return Ok(added);
+        }
         let t0 = Instant::now();
         self.rebuild_graph();
         eprintln!("[rag] HNSW built in {:.1}ms", t0.elapsed().as_secs_f64() * 1000.0);
@@ -3421,18 +3648,32 @@ fn spawn_bulk_index(st: &Shared, full: bool, use_gpu: bool) {
 
         let mut chunks_total = 0usize;
         let mut skipped = 0usize;
+        let mut unchanged = 0usize;
         // One file per call: progress stays per-file, and a file that fails to
-        // read or embed costs only itself.
+        // read or embed costs only itself. The graph is built once at the end.
+        bg.lock().unwrap().rag.defer_graph = true;
         for (i, rel) in walked.iter().enumerate() {
             set("embedding", format!("{rel}"), i, walked.len(), chunks_total, skipped, true);
             let Ok(content) = fs::read_to_string(rootp.join(rel)) else { skipped += 1; continue };
             if content.trim().is_empty() { skipped += 1; continue; }
             let abs = rootp.join(rel).to_string_lossy().to_string();
+            if rag_is_current(&bg.lock().unwrap().rag, &abs, &content) {
+                unchanged += 1;
+                continue;
+            }
             let lang = ext_lang(rel);
             let entry = FileEntry { name: abs, content, language: lang.to_string() };
             match index_files(&bg, std::slice::from_ref(&entry), lang_domain(lang)) {
                 Ok((added, _)) => chunks_total += added,
                 Err(e) => { skipped += 1; eprintln!("[bulk] {rel}: {e}"); }
+            }
+        }
+        {
+            let mut s = bg.lock().unwrap();
+            s.rag.defer_graph = false;
+            if chunks_total > 0 {
+                s.rag.rebuild_graph();
+                if let Err(e) = s.rag.save() { eprintln!("[rag] save warning: {e}"); }
             }
         }
 
@@ -3462,10 +3703,11 @@ fn spawn_bulk_index(st: &Shared, full: bool, use_gpu: bool) {
             }
         }
         let _ = full;   // a full re-walk is the only mode; kept for the API shape
-        set("done", format!("{} files, {chunks_total} chunks indexed", walked.len() - skipped),
+        set("done", format!("{} files, {chunks_total} chunks indexed, {unchanged} unchanged",
+            walked.len() - skipped - unchanged),
             walked.len(), walked.len(), chunks_total, skipped, false);
-        eprintln!("[bulk] done: {} files, {chunks_total} chunks, {skipped} skipped",
-            walked.len() - skipped);
+        eprintln!("[bulk] done: {} files, {chunks_total} chunks, {unchanged} unchanged, {skipped} skipped",
+            walked.len() - skipped - unchanged);
     });
 }
 
@@ -4762,8 +5004,18 @@ fn main() {
                         !s.workspace.manifest.path.is_empty()
                     };
                     if has_ws {
-                        eprintln!("[rag] indexing the workspace in the background");
-                        spawn_bulk_index(&bg, false, false);
+                        // First index of a repo: GPU embedding is ~13x faster
+                        // (measured 24.8 vs 2.9 chunks/s) and briefly pauses
+                        // the chat model, which nobody is using yet at boot.
+                        // Later boots re-embed only changed files, on the CPU,
+                        // so chat is never interrupted for an incremental pass.
+                        let first = {
+                            let s = bg.lock().unwrap();
+                            s.rag.domain_count("code") + s.rag.domain_count("text") == 0
+                        };
+                        eprintln!("[rag] indexing the workspace in the background ({})",
+                            if first { "first index, on the GPU" } else { "incremental, on the CPU" });
+                        spawn_bulk_index(&bg, false, first);
                     }
                 }
                 Err(e) => eprintln!("[embed] eager start failed: {e} — retrying on first RAG use"),
@@ -5316,11 +5568,12 @@ fn index_files(st: &Shared, files: &[FileEntry], domain: &str) -> Result<(usize,
     ensure_embed_ready(st)?;
 
     // Phase 1: lock briefly to read config
-    let (endpoint, code_doc_prefix, chunk_size, chunk_overlap, chunker_tool, max_per_file) = {
+    let (endpoint, code_doc_prefix, chunk_size, chunk_overlap, chunker_tool, max_per_file,
+         embed_ctx, embed_slots) = {
         let s = st.lock().unwrap();
         (s.cfg.embedding_endpoint(), s.cfg.embed.doc_prefix.clone(),
          s.rag.cfg.chunk_size, s.rag.cfg.chunk_overlap, s.rag.cfg.chunker_tool.clone(),
-         s.rag.cfg.max_chunks_per_file)
+         s.rag.cfg.max_chunks_per_file, s.cfg.embed.context_size, s.cfg.embed.parallel_slots)
     };
     // Lock released here
 
@@ -5345,6 +5598,7 @@ fn index_files(st: &Shared, files: &[FileEntry], domain: &str) -> Result<(usize,
     // the ones we would otherwise pay to embed and then store. Applied per
     // file rather than to the batch, so indexing several files together
     // cannot let one of them consume another's allowance.
+    let mut capped: HashSet<String> = HashSet::new();
     let chunks = if max_per_file > 0 {
         let mut kept: Vec<Chunk> = Vec::with_capacity(chunks.len());
         let mut seen: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
@@ -5363,6 +5617,7 @@ fn index_files(st: &Shared, files: &[FileEntry], domain: &str) -> Result<(usize,
             eprintln!("[rag] {file}: {total} chunks exceeds max_chunks_per_file={max_per_file} \
                        — indexed the first {max_per_file}, {} not indexed",
                 total - max_per_file);
+            capped.insert(file.clone());
         }
         kept
     } else {
@@ -5372,6 +5627,17 @@ fn index_files(st: &Shared, files: &[FileEntry], domain: &str) -> Result<(usize,
     // Domain-appropriate document embedding prefix.
     let doc_prefix = if domain == "text" { TEXT_DOC_PREFIX } else { code_doc_prefix.as_str() };
 
+    // Split chunks the embed server would reject for length. Without a
+    // tokenizer answer, assume a dense 2 bytes per token.
+    let budget = embed_token_budget(embed_ctx, embed_slots, doc_prefix);
+    let count = |t: &str| count_tokens_remote(&endpoint, t).unwrap_or(t.len() / 2 + 1);
+    let before = chunks.len();
+    let (chunks, split) = fit_chunks_to_budget(chunks, budget, &count);
+    if split > 0 {
+        eprintln!("[rag] split {split} chunk(s) over the {budget}-token embed budget \
+                   into {} pieces", chunks.len() - before + split);
+    }
+
     // Phase 2: embedding call (network I/O, no lock held)
     eprintln!("[rag] embedding {} '{domain}' chunks from {} files...",
         chunks.len(), files.len());
@@ -5379,13 +5645,89 @@ fn index_files(st: &Shared, files: &[FileEntry], domain: &str) -> Result<(usize,
     let texts: Vec<&str> = chunks.iter().map(|c| c.text.as_str()).collect();
     let vectors = get_embeddings_batch(&endpoint, &texts, doc_prefix)?;
     drop(texts);   // end the borrow of `chunks` before moving it into the store
+    // Drop any chunk the server still refused, rather than the whole file.
+    let mut refused: HashSet<String> = HashSet::new();
+    let (chunks, vectors): (Vec<Chunk>, Vec<Vec<f32>>) = chunks.into_iter().zip(vectors)
+        .filter_map(|(c, v)| match v {
+            Some(v) => Some((c, v)),
+            None => {
+                eprintln!("[rag] not indexed: {}", c.source);
+                refused.insert(c.file);
+                None
+            }
+        })
+        .unzip();
     eprintln!("[rag] {} embeddings in {:.1}s", vectors.len(), t0.elapsed().as_secs_f64());
 
     // Phase 3: lock briefly to store results
     let file_names: Vec<String> = files.iter().map(|f| f.name.clone()).collect();
     let mut s = st.lock().unwrap();
     let added = s.rag.store_embeddings(chunks, vectors, file_names, domain)?;
+    // A file missing refused chunks gets no hash, so the next pass retries
+    // it. One cut short by the cap is hashed with the cap, so raising the cap
+    // re-indexes it while an unchanged cap still skips it.
+    rag_hash_record(files.iter()
+        .filter(|f| !refused.contains(&f.name))
+        .map(|f| (f.name.clone(), if capped.contains(&f.name) {
+            capped_hash(&f.content, max_per_file)
+        } else {
+            hash_str(&f.content)
+        })));
     Ok((added, s.rag.domain_count(domain)))
+}
+
+// ── Content hashes of indexed files ─────────────────────────
+//
+// The index stores chunks, not what they were cut from, so nothing could
+// tell an unchanged file from an edited one: every boot re-embedded the
+// whole workspace (~9 minutes of CPU for vke-cpp, blocking retrieval the
+// whole time), and every read_file re-embedded a file the index already
+// had. A file whose content hash matches and whose chunks are present is
+// now skipped by both paths.
+
+const RAG_HASHES_PATH: &str = "data/rag_hashes.json";
+
+fn rag_hashes() -> &'static Mutex<HashMap<String, u64>> {
+    static H: OnceLock<Mutex<HashMap<String, u64>>> = OnceLock::new();
+    H.get_or_init(|| {
+        let map = fs::read_to_string(RAG_HASHES_PATH).ok()
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or_default();
+        Mutex::new(map)
+    })
+}
+
+fn rag_hash_record(entries: impl Iterator<Item = (String, u64)>) {
+    let mut h = rag_hashes().lock().unwrap();
+    for (file, hash) in entries {
+        h.insert(file, hash);
+    }
+    if let Ok(text) = serde_json::to_string(&*h) {
+        let _ = fs::write(RAG_HASHES_PATH, text);
+    }
+}
+
+/// Drop hashes of files the index no longer holds (after a clear).
+fn rag_hash_prune(rag: &RagStore) {
+    let mut h = rag_hashes().lock().unwrap();
+    let held: HashSet<&str> = rag.chunks.iter().map(|c| c.file.as_str()).collect();
+    h.retain(|f, _| held.contains(f.as_str()));
+    if let Ok(text) = serde_json::to_string(&*h) {
+        let _ = fs::write(RAG_HASHES_PATH, text);
+    }
+}
+
+/// Hash recorded for a file whose chunks were cut short by the per-file cap.
+fn capped_hash(content: &str, cap: usize) -> u64 {
+    hash_str(&format!("{content}\0max_chunks_per_file={cap}"))
+}
+
+/// Indexed, and indexed from exactly this content: fully, or as far as the
+/// current per-file cap allows.
+fn rag_is_current(rag: &RagStore, file: &str, content: &str) -> bool {
+    let Some(&stored) = rag_hashes().lock().unwrap().get(file) else { return false };
+    (stored == hash_str(content) || stored == capped_hash(content, rag.cfg.max_chunks_per_file))
+        && rag.chunks.iter().any(|c| c.file == file)
 }
 
 fn handle_rag_index(st: &Shared, body: &str) -> serde_json::Value {
@@ -5423,7 +5765,12 @@ const MAX_INDEX_FILES: usize = 2000;
 fn ext_lang(name: &str) -> &'static str {
     let ext = name.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
     match ext.as_str() {
-        "rs" => "rust", "c" | "h" => "c", "cpp" | "cc" | "cxx" | "hpp" => "c++",
+        "rs" => "rust", "c" | "h" => "c",
+        "cpp" | "cc" | "cxx" | "hpp" | "hh" | "inl" | "ipp" | "tpp" => "c++",
+        // Shader languages are C-family code; as "text" they were embedded
+        // into the prose pool, where a code search never looks.
+        "slang" | "hlsl" | "glsl" | "vert" | "frag" | "comp" | "geom" | "tesc" | "tese"
+            | "mesh" | "task" | "rgen" | "rchit" | "rmiss" | "rahit" => "c++",
         "ts" | "tsx" => "typescript", "js" | "jsx" => "javascript",
         "py" => "python", "go" => "go", "java" => "java",
         "html" | "htm" => "html", "css" | "scss" | "sass" | "less" => "css",
@@ -5568,7 +5915,7 @@ fn handle_rag_search(st: &Shared, body: &str) -> serde_json::Value {
 
     // Phase 2: embed query (no lock)
     let limit = req.limit.unwrap_or(search_limit);
-    let query_vec = match get_embedding(&endpoint, &req.query, &query_prefix) {
+    let query_vec = match get_query_embedding(&endpoint, &req.query, &query_prefix) {
         Ok(v) => v,
         Err(e) => return serde_json::json!({"error": e}),
     };
@@ -5590,6 +5937,7 @@ fn handle_rag_clear(st: &Shared, body: &str) -> serde_json::Value {
         Some("code") => s.rag.clear_domain("code"),
         _ => s.rag.clear(),
     };
+    rag_hash_prune(&s.rag);
     match result {
         Ok(()) => serde_json::json!({"ok": true}),
         Err(e) => serde_json::json!({"error": e}),
@@ -6217,10 +6565,14 @@ fn spawn_auto_index(st: &Shared, root: Option<&Path>, rel: &str) {
         {
             let mut s = bg.lock().unwrap();
             if !s.rag.cfg.enabled || !s.cfg.embed.enabled { return; }
+            let current = rag_is_current(&s.rag, &key, &content);
             let led = s.files.entry(key.clone()).or_default();
             if led.indexed && led.hash == hash { return; }
             led.hash = hash;
             led.indexed = true;
+            if current {
+                return;   // the workspace index already has this exact content
+            }
         }
 
         let lang = ext_lang(&name);
