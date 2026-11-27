@@ -1124,6 +1124,138 @@ fn sanitize_matching(s: &str, select: impl Fn(&str) -> bool) -> String {
 /// Drives the corrective round: a turn that meant to call something and got
 /// the syntax wrong should be told so, not silently treated as a final
 /// answer. It must not fire on an answer that merely discusses the tools.
+// ── Grounding check ─────────────────────────────────────────
+//
+// Seen on vke-cpp: asked to quote the lines of a shader that apply a bias,
+// the 9B answered from retrieved chunks with three "exact lines" and three
+// constants that exist nowhere in the repo — the DDGI paper's formula, from
+// training, with house-style names invented around it. Prompting lowers the
+// rate; this catches it. Before a final answer goes out, every code-like
+// name it presents (backticked, or inside a fenced block) is looked up in
+// the workspace. Names found nowhere get one corrective round with tools,
+// then a visible note on the answer.
+
+/// Tools whose success means files on disk changed. run_bash is included:
+/// a git checkout or a build step can rewrite sources as easily as an edit.
+const MUTATING_TOOLS: &[&str] = &["edit_file", "write_file", "regex_replace", "move_file", "delete_file", "run_bash"];
+
+/// Most missing names listed back to the model or the user.
+const GROUNDING_LIST_MAX: usize = 8;
+/// Files bigger than this are not scanned (generated code, data dumps).
+const GROUNDING_MAX_FILE: u64 = 2 * 1024 * 1024;
+
+/// Call `f` on every identifier-shaped token in `text`.
+fn for_each_ident<'a>(text: &'a str, mut f: impl FnMut(&'a str)) {
+    let b = text.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i].is_ascii_alphabetic() || b[i] == b'_' {
+            let start = i;
+            while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') { i += 1; }
+            f(&text[start..i]);
+        } else {
+            i += 1;
+        }
+    }
+}
+
+/// A token that reads as a code name rather than an English word:
+/// snake_case, camelCase/PascalCase with an inner capital, or kConstant.
+fn is_code_name(t: &str) -> bool {
+    if t.len() < 4 || t.bytes().all(|c| c == b'_') { return false; }
+    let inner_cap = t.as_bytes().windows(2).any(|w| w[0].is_ascii_lowercase() && w[1].is_ascii_uppercase());
+    t.contains('_') || inner_cap
+}
+
+/// Code names an answer presents as real: backticked spans outside fences,
+/// and everything inside fenced blocks. Path-like spans are skipped.
+fn answer_code_names(answer: &str) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    let mut push = |t: &str| {
+        if is_code_name(t) && !names.iter().any(|n| n == t) { names.push(t.to_string()); }
+    };
+    let mut in_fence = false;
+    for line in answer.lines() {
+        if line.trim_start().starts_with("```") { in_fence = !in_fence; continue; }
+        if in_fence { for_each_ident(line, &mut push); continue; }
+        let mut parts = line.split('`');
+        parts.next();   // text before the first backtick
+        while let (Some(span), Some(_)) = (parts.next(), parts.next()) {
+            let looks_like_path = span.contains('/')
+                || span.rsplit_once('.').is_some_and(|(_, ext)|
+                    (1..=5).contains(&ext.len()) && ext.bytes().all(|c| c.is_ascii_alphanumeric()) && !span.contains('('));
+            if !looks_like_path { for_each_ident(span, &mut push); }
+        }
+    }
+    names
+}
+
+/// The names in `names` that appear nowhere in the workspace or in `exempt`
+/// (the user's own messages and this turn's tool output), in answer order.
+fn ungrounded_names(names: &[String], root: &Path, exempt: &str) -> Vec<String> {
+    let mut want: HashSet<&str> = names.iter().map(|s| s.as_str()).collect();
+    for_each_ident(exempt, |t| { want.remove(t); });
+    for rel in workspace_walk(root) {
+        if want.is_empty() { break; }
+        let path = root.join(&rel);
+        if fs::metadata(&path).map_or(true, |m| m.len() > GROUNDING_MAX_FILE) { continue; }
+        let Ok(text) = fs::read_to_string(&path) else { continue };
+        for_each_ident(&text, |t| { want.remove(t); });
+    }
+    names.iter().filter(|n| want.contains(n.as_str())).cloned().collect()
+}
+
+/// The question wants a tool actually run: it says "use/call/run <tool>",
+/// or asks what a call or step "returned". A question that rules tools out
+/// ("without using any tools", "no tools") never does.
+///
+/// Seen on vke-cpp: told to call write_file twice and report what the second
+/// call returned, the 9B made no call at all and "quoted" an error message
+/// that write_file has never produced.
+fn wants_tool_run(question: &str) -> bool {
+    let q = question.to_lowercase();
+    if q.contains("no tools") || q.contains("without using any tool") || q.contains("without tools") {
+        return false;
+    }
+    let names_a_call = tools::TOOL_NAMES.iter().any(|t| {
+        ["use ", "call ", "run ", "using "].iter().any(|v| q.contains(&format!("{v}{t}")))
+    });
+    names_a_call || q.contains("returned") || q.contains("what each step return")
+}
+
+/// The user asked for new code, so unfamiliar names are expected: skip the
+/// corrective round (the note still goes out).
+fn asks_for_new_code(question: &str) -> bool {
+    let q = question.to_lowercase();
+    ["write ", "implement", "add a", "add an", "create", "generate", "draft", "sketch",
+     "propose", "example", "how would i", "how could i", "how should i"]
+        .iter().any(|k| q.contains(k))
+}
+
+fn backticked_list(names: &[String]) -> String {
+    let shown: Vec<String> = names.iter().take(GROUNDING_LIST_MAX).map(|n| format!("`{n}`")).collect();
+    let more = names.len().saturating_sub(GROUNDING_LIST_MAX);
+    if more > 0 { format!("{} and {more} more", shown.join(", ")) } else { shown.join(", ") }
+}
+
+/// A final answer that ends in a tool call written as text: the prose before
+/// it, and the name of the tool it wanted. None when it is a real answer.
+fn split_unrun_call(text: &str) -> Option<(&str, String)> {
+    let cut = ["<tool_call>", "<function="].iter().filter_map(|m| text.find(m)).min();
+    let cut = match cut {
+        Some(c) => c,
+        None if !recover_tool_calls(text).is_empty() => 0,
+        None => return None,
+    };
+    let tail = &text[cut..];
+    let name = tail.find("<function=")
+        .map(|i| tail[i + 10..].split(|c: char| c == '>' || c.is_whitespace()).next().unwrap_or("").to_string())
+        .filter(|n| !n.is_empty())
+        .or_else(|| recover_tool_calls(text).first().map(|c| c.name.clone()))
+        .unwrap_or_else(|| "a tool call".into());
+    Some((&text[..cut], name))
+}
+
 fn looks_like_tool_attempt(text: &str) -> bool {
     let names_a_tool = || tools::TOOL_NAMES.iter().any(|t| text.contains(&format!("\"{t}\"")));
     // A bare "arguments"/"parameters" key is ordinary in an answer that shows
@@ -1583,6 +1715,69 @@ mod budget_tests {
     }
 
     #[test]
+    fn cpu_indexing_leaves_room_for_search_queries() {
+        // CPU embedder (the default between bulk runs): one text per request.
+        assert_eq!(embed_batch_size(0), 1);
+        assert_eq!(embed_batch_size(-1), 1);
+        // GPU embedder during a bulk index: full batches.
+        assert_eq!(embed_batch_size(99), EMBED_BATCH_CHUNK);
+    }
+
+    #[test]
+    fn every_extension_with_a_language_is_walked() {
+        // ext_lang naming a language for an extension the walker drops is
+        // how shaders silently stayed out of the index.
+        for ext in ["cpp", "cc", "cxx", "hpp", "hh", "inl", "ipp", "tpp", "slang", "hlsl", "glsl",
+                    "vert", "frag", "comp", "geom", "tesc", "tese", "mesh", "task", "rgen",
+                    "rchit", "rmiss", "rahit", "rs", "py", "ts", "md", "htm", "markdown"] {
+            assert!(ws_name_ok(&format!("x.{ext}")), ".{ext} has a language but is not walked");
+        }
+    }
+
+    #[test]
+    fn grounding_finds_invented_names_and_spares_real_ones() {
+        let ws = std::env::temp_dir().join(format!("grounding-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&ws);
+        fs::create_dir_all(ws.join("shaders")).unwrap();
+        fs::write(ws.join("shaders/ddgi_sample.slang"),
+            "static const float kDdgiNormalBias = 0.25;\r\nfloat3 ddgi_biased_point(float3 X) { return X; }\r\n").unwrap();
+        let answer = "In `shaders/ddgi.slang` the bias is applied by `ddgi_biased_point`:\n\
+                      ```slang\nfloat3 biased = X + n * kDdgiIrradianceBias * spacing;\n\
+                      float3 Xb = biased * kDdgiNormalBias;\n```\n\
+                      Constants: `kDdgiDepthBias`, `OUT_OF_DATE` and the word `bias`.";
+        let names = answer_code_names(answer);
+        // Paths and plain words are not names; fenced and backticked code is.
+        assert!(!names.iter().any(|n| n == "ddgi" || n == "slang" || n == "bias" || n == "spacing"), "{names:?}");
+        for n in ["ddgi_biased_point", "kDdgiIrradianceBias", "kDdgiNormalBias", "kDdgiDepthBias", "OUT_OF_DATE"] {
+            assert!(names.iter().any(|x| x == n), "{n} missing from {names:?}");
+        }
+        let missing = ungrounded_names(&names, &ws, "please rename it to OUT_OF_DATE");
+        assert_eq!(missing, vec!["kDdgiIrradianceBias".to_string(), "kDdgiDepthBias".to_string()]);
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn tool_runs_are_wanted_only_when_asked_for() {
+        assert!(wants_tool_run("Use write_file to create notes.md, then call write_file AGAIN and tell me what it returned."));
+        assert!(wants_tool_run("Move a.md to b.md, then delete it. Tell me what each step returned."));
+        assert!(!wants_tool_run("Without using any tools: what was the first thing I asked?"));
+        assert!(!wants_tool_run("No tools: summarize what we established."));
+        assert!(!wants_tool_run("Explain how the frame scheduler aliases passes."));
+    }
+
+    #[test]
+    fn an_unrun_call_in_the_final_answer_is_split_off() {
+        let xml = "Renamed it in the header.\n<tool_call>\n<function=edit_file>\n<parameter=file_path>\nrhi.h\n</parameter>\n</function>\n</tool_call>";
+        let (kept, name) = split_unrun_call(xml).unwrap();
+        assert_eq!(kept.trim(), "Renamed it in the header.");
+        assert_eq!(name, "edit_file");
+        let json = "{\"name\":\"read_file\",\"arguments\":{\"file_path\":\"a.h\"}}";
+        let (kept, name) = split_unrun_call(json).unwrap();
+        assert_eq!((kept, name.as_str()), ("", "read_file"));
+        assert!(split_unrun_call("A normal answer that mentions edit_file.").is_none());
+    }
+
+    #[test]
     fn recovers_a_bare_json_call_and_ignores_prose_examples() {
         let qwen = "```xml\n{{\"name\": \"list_dir\", \"arguments\": {\"path\": \"engine\"}}}\n```";
         let c = recover_tool_calls(qwen);
@@ -1975,26 +2170,46 @@ fn embed_one(endpoint: &str, text: &str, prefix: &str, timeout_secs: u64) -> Res
 /// whether indexing succeeds.
 const EMBED_BATCH_CHUNK: usize = 64;
 
+/// Texts per indexing request. On a GPU embedder (bulk index, chat model
+/// unloaded) big batches are fastest. On the CPU embedder, which also serves
+/// live search queries, a query is queued behind every text already sent:
+/// after a rename the edit sync sent batches of 64, and every search for the
+/// next seven turns hit its 8 s timeout and ran without retrieval. One text
+/// per request leaves the second slot free for a query.
+fn embed_batch_size(embed_gpu_layers: i32) -> usize {
+    if embed_gpu_layers > 0 { EMBED_BATCH_CHUNK } else { 1 }
+}
+
+/// Progress lines while embedding: every this many texts.
+const EMBED_PROGRESS_EVERY: usize = 64;
+
 /// Embed every text, in bounded sub-batches.
 ///
 /// A slot is `None` when the server rejected that one text: one bad chunk
 /// used to fail the whole file, which on vke-cpp silently left 32 of 140
 /// files out of the index.
-fn get_embeddings_batch(endpoint: &str, texts: &[&str], prefix: &str) -> Result<Vec<Option<Vec<f32>>>, String> {
+fn get_embeddings_batch(endpoint: &str, texts: &[&str], prefix: &str, batch: usize)
+    -> Result<Vec<Option<Vec<f32>>>, String>
+{
     if texts.is_empty() { return Ok(Vec::new()); }
-    if texts.len() <= EMBED_BATCH_CHUNK {
+    let batch = batch.max(1);
+    if texts.len() <= batch {
         return embed_one_batch(endpoint, texts, prefix);
     }
     let mut out: Vec<Option<Vec<f32>>> = Vec::with_capacity(texts.len());
     let t0 = Instant::now();
-    for group in texts.chunks(EMBED_BATCH_CHUNK) {
+    let mut logged = 0;
+    for group in texts.chunks(batch) {
         out.extend(embed_one_batch(endpoint, group, prefix)?);
         // A multi-minute index with a silent log looks indistinguishable from
         // a hang, which is what the single-request version actually was.
-        eprintln!("[rag] embedded {}/{} chunks ({:.0}%, {:.0}s elapsed)",
-            out.len(), texts.len(),
-            100.0 * out.len() as f64 / texts.len() as f64,
-            t0.elapsed().as_secs_f64());
+        if out.len() - logged >= EMBED_PROGRESS_EVERY || out.len() == texts.len() {
+            logged = out.len();
+            eprintln!("[rag] embedded {}/{} chunks ({:.0}%, {:.0}s elapsed)",
+                out.len(), texts.len(),
+                100.0 * out.len() as f64 / texts.len() as f64,
+                t0.elapsed().as_secs_f64());
+        }
     }
     Ok(out)
 }
@@ -2005,7 +2220,17 @@ fn get_embeddings_batch(endpoint: &str, texts: &[&str], prefix: &str) -> Result<
 fn embed_one_batch(endpoint: &str, texts: &[&str], prefix: &str) -> Result<Vec<Option<Vec<f32>>>, String> {
     if texts.is_empty() { return Ok(Vec::new()); }
     if texts.len() == 1 {
-        return get_embedding(endpoint, texts[0], prefix).map(|v| vec![Some(v)]);
+        // The server answered but refused this text: skip only it. A
+        // transport error (server down) still fails, so a dead embedder is
+        // not retried once per chunk.
+        return match get_embedding(endpoint, texts[0], prefix) {
+            Ok(v) => Ok(vec![Some(v)]),
+            Err(e) if e.starts_with("no embedding in response") => {
+                eprintln!("[embed] skipping a text: {}", prefix_at_boundary(&e, 200));
+                Ok(vec![None])
+            }
+            Err(e) => Err(e),
+        };
     }
     let (host, port, path) = parse_endpoint(endpoint)?;
 
@@ -2658,6 +2883,13 @@ const WS_EXTS: &[&str] = &[
     "s", "vue", "svelte", "astro", "graphql", "gql", "proto", "cmake",
     "mk", "xml", "ini", "cfg", "conf", "hbs", "ejs", "pug", "scss",
     "sass", "less", "styl", "wat",
+    // C++ variants and shaders. Without these the walker dropped every
+    // .slang file before indexing: 41 of vke-cpp's 183 sources were never
+    // searchable, and a question about a shader got retrieval from the one
+    // shader the model had happened to read.
+    "cc", "cxx", "hh", "inl", "ipp", "tpp", "htm", "markdown",
+    "slang", "hlsl", "glsl", "vert", "frag", "comp", "geom", "tesc", "tese",
+    "mesh", "task", "rgen", "rchit", "rmiss", "rahit",
 ];
 const WS_SPECIAL_FILES: &[&str] = &["makefile", "dockerfile", "cmakelists.txt", ".gitignore", ".env"];
 /// Directories the fallback walker skips (git repos use `git ls-files`
@@ -2691,6 +2923,26 @@ fn workspace_walk(root: &Path) -> Vec<String> {
     let mut out = Vec::new();
     walk_dir(root, root, &mut out, 0);
     out
+}
+
+/// Tracked files the walk skipped, counted by extension, most first. Git
+/// repos only: without git there is no list of what "everything" is.
+fn unwalked_by_ext(root: &Path, walked: &[String]) -> Vec<(String, usize)> {
+    if !root.join(".git").exists() { return Vec::new(); }
+    let Ok(out) = Command::new("git").arg("-C").arg(root)
+        .args(["ls-files", "--cached", "--others", "--exclude-standard", "-z"]).output()
+    else { return Vec::new() };
+    let walked: HashSet<&str> = walked.iter().map(|s| s.as_str()).collect();
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    for p in String::from_utf8_lossy(&out.stdout).split('\0').filter(|p| !p.is_empty()) {
+        if walked.contains(p) { continue; }
+        let base = p.rsplit('/').next().unwrap_or(p);
+        let ext = base.rsplit_once('.').map_or("(no extension)".to_string(), |(_, e)| format!(".{}", e.to_lowercase()));
+        *counts.entry(ext).or_default() += 1;
+    }
+    let mut v: Vec<(String, usize)> = counts.into_iter().collect();
+    v.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    v
 }
 
 fn git_ls_files(root: &Path) -> Option<Vec<String>> {
@@ -3684,12 +3936,31 @@ fn spawn_bulk_index(st: &Shared, full: bool, use_gpu: bool) {
                 Err(e) => { skipped += 1; eprintln!("[bulk] {rel}: {e}"); }
             }
         }
+        // Files under this root the index still holds but the walk no longer
+        // found were moved or deleted: their chunks would keep answering
+        // searches with code that is not there.
+        let pruned = {
+            let present: HashSet<String> = walked.iter()
+                .map(|rel| rootp.join(rel).to_string_lossy().to_string()).collect();
+            let prefix = format!("{}/", rootp.to_string_lossy().trim_end_matches('/'));
+            let mut s = bg.lock().unwrap();
+            let gone: HashSet<String> = s.rag.chunks.iter()
+                .filter(|c| c.file.starts_with(&prefix) && !present.contains(&c.file))
+                .map(|c| c.file.clone()).collect();
+            if !gone.is_empty() {
+                s.rag.chunks.retain(|c| !gone.contains(&c.file));
+                s.rag.indexed_files.retain(|f| !gone.contains(f));
+                eprintln!("[bulk] dropped {} file(s) no longer in the workspace", gone.len());
+            }
+            gone.len()
+        };
         {
             let mut s = bg.lock().unwrap();
             s.rag.defer_graph = false;
-            if chunks_total > 0 {
+            if chunks_total > 0 || pruned > 0 {
                 s.rag.rebuild_graph();
                 if let Err(e) = s.rag.save() { eprintln!("[rag] save warning: {e}"); }
+                if pruned > 0 { rag_hash_prune(&s.rag); }
             }
         }
 
@@ -3725,6 +3996,19 @@ fn spawn_bulk_index(st: &Shared, full: bool, use_gpu: bool) {
             walked.len(), walked.len(), chunks_total, skipped, false);
         eprintln!("[bulk] done: {} files, {chunks_total} chunks, {unchanged} unchanged, {skipped} skipped",
             walked.len() - skipped - unchanged);
+        // Say what the walk left out, by type: a file count alone hid that
+        // every shader in vke-cpp was being dropped.
+        let left_out = unwalked_by_ext(rootp, &walked);
+        if !left_out.is_empty() {
+            let list: Vec<String> = left_out.iter().take(10).map(|(e, n)| format!("{n} {e}")).collect();
+            eprintln!("[bulk] not indexed (file type not handled): {}", list.join(", "));
+        }
+        // Changes made while this pass ran: sync again, on the CPU.
+        let again = std::mem::take(&mut bg.lock().unwrap().resync_pending);
+        if again {
+            eprintln!("[rag] running the sync queued during this pass");
+            spawn_bulk_index(&bg, false, false);
+        }
     });
 }
 
@@ -4573,6 +4857,9 @@ struct State {
     /// the embedder runs on the GPU. The two never share VRAM, so chat and
     /// model loads are refused until the index restores the model.
     gpu_index: bool,
+    /// Files changed while an index pass was running. That pass walked the
+    /// tree before the change, so another pass runs when it finishes.
+    resync_pending: bool,
     /// Free VRAM sampled just before the current model was spawned, with the
     /// launch it was spawned for: (model, ngl, ctx, free_before_mib).
     /// Consumed once the server reports ready.
@@ -4981,6 +5268,7 @@ fn main() {
         vram_probe: boot_probe,
         bulk: None,
         gpu_index: false,
+        resync_pending: false,
         files: std::collections::HashMap::new(),
         cfg, models, llama, embed, rag,
         tools: tool_runtime,
@@ -5598,11 +5886,12 @@ fn index_files(st: &Shared, files: &[FileEntry], domain: &str) -> Result<(usize,
 
     // Phase 1: lock briefly to read config
     let (endpoint, code_doc_prefix, chunk_size, chunk_overlap, chunker_tool, max_per_file,
-         embed_ctx, embed_slots) = {
+         embed_ctx, embed_slots, embed_batch) = {
         let s = st.lock().unwrap();
         (s.cfg.embedding_endpoint(), s.cfg.embed.doc_prefix.clone(),
          s.rag.cfg.chunk_size, s.rag.cfg.chunk_overlap, s.rag.cfg.chunker_tool.clone(),
-         s.rag.cfg.max_chunks_per_file, s.cfg.embed.context_size, s.cfg.embed.parallel_slots)
+         s.rag.cfg.max_chunks_per_file, s.cfg.embed.context_size, s.cfg.embed.parallel_slots,
+         embed_batch_size(s.cfg.embed.gpu_layers))
     };
     // Lock released here
 
@@ -5674,7 +5963,7 @@ fn index_files(st: &Shared, files: &[FileEntry], domain: &str) -> Result<(usize,
         chunks.len(), files.len());
     let t0 = Instant::now();
     let texts: Vec<&str> = chunks.iter().map(|c| c.text.as_str()).collect();
-    let vectors = get_embeddings_batch(&endpoint, &texts, doc_prefix)?;
+    let vectors = get_embeddings_batch(&endpoint, &texts, doc_prefix, embed_batch)?;
     drop(texts);   // end the borrow of `chunks` before moving it into the store
     // Drop any chunk the server still refused, rather than the whole file.
     let mut refused: HashSet<String> = HashSet::new();
@@ -6696,7 +6985,10 @@ fn handle_chat_stream(stream: &mut TcpStream, st: &Shared, req: &WriteReq, cfg: 
         discussion: quote exact fields, types, and signatures from it rather \
         than paraphrasing from memory, and show the relevant snippet in a fenced \
         block when you reference it. If retrieved reference material is present, \
-        ground your answer in it and say so when it doesn't cover the question."
+        ground your answer in it and say so when it doesn't cover the question. \
+        Retrieved excerpts are search hits, not whole files: never present code \
+        as an exact quote unless it appears verbatim in an excerpt or tool \
+        result, and never invent identifiers to fill a gap."
         .to_string();
     // Project overview: README head plus directory layout. Stable for a
     // given workspace, so it rides the prefix cache after the first turn.
@@ -6707,6 +6999,14 @@ fn handle_chat_stream(stream: &mut TcpStream, st: &Shared, req: &WriteReq, cfg: 
     // toggle changes the system prefix and costs one full re-prefill.
     if let Some(rt) = &tool_rt {
         system.push_str(&rt.system_addendum(cfg.preset.slim_tools));
+        // Seen on vke-cpp: asked to "Read shaders/ddgi.slang" and quote the
+        // lines applying a bias, the 9B answered from retrieved chunks of
+        // that file (the bias lives in another one), with no tool call, and
+        // "quoted" lines and constants that exist nowhere in the repo.
+        system.push_str("\n\nRetrieved excerpts show where to look, not everything \
+            that is there. When the user asks you to read a file, read it with \
+            read_file. When the excerpts do not contain what the answer needs, \
+            find it with grep_files or read_file before answering.");
     }
 
     if req.agentic {
@@ -6892,7 +7192,8 @@ fn handle_chat_stream(stream: &mut TcpStream, st: &Shared, req: &WriteReq, cfg: 
         // Sanitized like any other untrusted text: indexed documents can
         // carry ChatML separators as easily as a tool's output can.
         let content = format!(
-            "[reference material retrieved for the question above — not part of the dialogue]{}",
+            "[search excerpts retrieved for the question above: partial chunks chosen by \
+             similarity, not whole files — not part of the dialogue]{}",
             sanitize_specials(&rag_tail)
         );
         let tokens = count_tokens(llama_port, &content) + PER_MSG_OVERHEAD;
@@ -6994,6 +7295,15 @@ fn handle_chat_stream(stream: &mut TcpStream, st: &Shared, req: &WriteReq, cfg: 
     let mut tool_rounds = 0usize;
     let mut corrective_rounds = 0usize;
     let mut final_round = false;
+    // One grounding retry per turn (see ungrounded_names).
+    let mut grounding_retried = false;
+    // Set when a tool changed files; the turn ends with an index sync.
+    let mut files_changed = false;
+    // Tools that actually ran this turn, for the tool-claim check.
+    let mut ran_tools = 0usize;
+    let mut claim_retried = false;
+    let last_question: String = req.messages.iter().rev()
+        .find(|m| m.role == "user").map(|m| m.content.clone()).unwrap_or_default();
     let mut next_group = group + 1;
     let mut completed = false;
     // Set for the round after an empty reply: thinking is switched off for
@@ -7197,9 +7507,115 @@ fn handle_chat_stream(stream: &mut TcpStream, st: &Shared, req: &WriteReq, cfg: 
             } else if truncated {
                 send_sse(stream, &serde_json::json!({"notice": format!("stopped at the {reply_budget}-token reply limit")}));
             }
+            // Out of tool rounds with work still in hand, the 9B writes its
+            // next call as text (`<tool_call><function=edit_file>…`), which
+            // read as the answer. Say plainly that the turn stopped unfinished
+            // and keep the markup out of history, where it would teach the
+            // model that calls are written as text.
+            let mut content = rr.content;
+            if final_round {
+                if let Some((kept, unrun)) = split_unrun_call(&content) {
+                    let note = format!(
+                        "\n\n*Stopped: this turn used all {MAX_TOOL_ROUNDS} tool rounds before the \
+                         work was finished, so the next step ({unrun}) was not run. Say \
+                         \"continue\" to pick up from here.*");
+                    send_sse(stream, &serde_json::json!({
+                        "notice": format!("tool budget ran out with work unfinished: {unrun} not run")
+                    }));
+                    send_sse(stream, &serde_json::json!({"token": note}));
+                    content = format!("{}{note}", kept.trim_end());
+                }
+            }
+            // A requested tool run must have happened: an answer that reports
+            // results when nothing ran this turn is describing calls it never
+            // made. Withdraw it and require the calls, with tool_choice forced.
+            if ran_tools == 0 && !claim_retried && !final_round
+                && corrective_rounds < MAX_CORRECTIVE_ROUNDS && wants_tool_run(&last_question)
+            {
+                claim_retried = true;
+                corrective_rounds += 1;
+                force_tool_round = true;
+                send_sse(stream, &serde_json::json!({
+                    "notice": "answer reported tool results, but no tool ran this turn — asking the model to make the calls"
+                }));
+                send_sse(stream, &serde_json::json!({"retract": true}));
+                let ask = "No tool has run in this turn, so there are no results to report. \
+                           Make the calls the request asks for now, one at a time, and report \
+                           only what they actually return.";
+                let g = next_group;
+                next_group += 1;
+                for (role, text) in [("assistant", content.as_str()), ("user", ask)] {
+                    msgs.push(BMsg {
+                        msg: serde_json::json!({"role": role, "content": text}),
+                        group: g,
+                        pinned: true, stub: false,
+                        tokens: count_tokens(llama_port, text) + PER_MSG_OVERHEAD,
+                    });
+                }
+                continue;
+            }
+            // Grounding: every code name the answer presents must exist in the
+            // workspace, the user's own words, or this turn's tool output.
+            if let Some(root) = workspace.as_deref() {
+                let names = answer_code_names(&content);
+                if !names.is_empty() {
+                    let t_g = Instant::now();
+                    let mut exempt: String = req.messages.iter()
+                        .filter(|m| m.role == "user").map(|m| m.content.as_str())
+                        .collect::<Vec<_>>().join("\n");
+                    for m in msgs.iter().filter(|m| m.msg["role"] == "tool") {
+                        exempt.push('\n');
+                        exempt.push_str(m.msg["content"].as_str().unwrap_or(""));
+                    }
+                    let missing = ungrounded_names(&names, root, &exempt);
+                    eprintln!("[grounding] {} names checked, {} not in the workspace ({:.1} ms){}",
+                        names.len(), missing.len(), t_g.elapsed().as_secs_f64() * 1000.0,
+                        if missing.is_empty() { String::new() } else { format!(": {}", missing.join(", ")) });
+                    if !missing.is_empty() {
+                        let list = backticked_list(&missing);
+                        if !grounding_retried && !final_round
+                            && corrective_rounds < MAX_CORRECTIVE_ROUNDS
+                            && !asks_for_new_code(&last_question)
+                        {
+                            grounding_retried = true;
+                            corrective_rounds += 1;
+                            send_sse(stream, &serde_json::json!({
+                                "notice": format!("answer named {} that don't exist in the workspace — asking the model to check", list)
+                            }));
+                            // The draft was already streamed: tell the client to
+                            // clear it, so only the checked answer remains.
+                            send_sse(stream, &serde_json::json!({"retract": true}));
+                            let ask = format!(
+                                "Your answer named {list}, which appear nowhere in the workspace. \
+                                 Do not guess. Find the real code with grep_files or read_file and \
+                                 quote only what is there. If a name is proposed new code or comes \
+                                 from outside this repository, say so next to it.");
+                            let g = next_group;
+                            next_group += 1;
+                            for (role, text) in [("assistant", content.as_str()), ("user", ask.as_str())] {
+                                msgs.push(BMsg {
+                                    msg: serde_json::json!({"role": role, "content": text}),
+                                    group: g,
+                                    pinned: true, stub: false,
+                                    tokens: count_tokens(llama_port, text) + PER_MSG_OVERHEAD,
+                                });
+                            }
+                            continue;
+                        }
+                        let note = format!(
+                            "\n\n*Not found anywhere in the workspace: {list}. Treat these as proposed \
+                             code or general knowledge, not as code from this repository.*");
+                        send_sse(stream, &serde_json::json!({
+                            "notice": format!("{} not found in the workspace", missing.len())
+                        }));
+                        send_sse(stream, &serde_json::json!({"token": note}));
+                        content.push_str(&note);
+                    }
+                }
+            }
             // Final answer. The client stores it from this event (not from
             // accumulated token deltas) so history round-trips byte-exactly.
-            let final_msg = serde_json::json!({"role": "assistant", "content": rr.content});
+            let final_msg = serde_json::json!({"role": "assistant", "content": content});
             send_sse(stream, &serde_json::json!({"history": final_msg}));
             completed = true;
             break;
@@ -7226,6 +7642,7 @@ fn handle_chat_stream(stream: &mut TcpStream, st: &Shared, req: &WriteReq, cfg: 
         send_sse(stream, &serde_json::json!({"history": asst_msg}));
 
         let mut ctx_exhausted = false;
+        ran_tools += rr.tool_calls.len();
         for c in &rr.tool_calls {
             // llama-server grammar-constrains arguments to JSON in the happy
             // path; when a model slips through with garbage, Null args make
@@ -7267,6 +7684,9 @@ fn handle_chat_stream(stream: &mut TcpStream, st: &Shared, req: &WriteReq, cfg: 
             } else {
                 rt.execute(&c.name, &args, workspace.as_deref())
             };
+            if result.ok && MUTATING_TOOLS.contains(&c.name.as_str()) {
+                files_changed = true;
+            }
             // A successful read is the model telling us this file matters.
             let result = if c.name == "read_file" && result.ok {
                 match read_path_arg(&args).map(str::to_string) {
@@ -7344,6 +7764,21 @@ fn handle_chat_stream(stream: &mut TcpStream, st: &Shared, req: &WriteReq, cfg: 
         }
     }
 
+    // Keep retrieval in step with the edits just made: re-embed what changed
+    // (on the CPU, in the background) and drop chunks of moved or deleted
+    // files. Without this the index served pre-edit code until a restart.
+    if files_changed {
+        let busy = st.lock().unwrap().bulk.as_ref().is_some_and(|b| b.running);
+        if busy {
+            // Dropping this lost the T6/T6b edits in the eval: the running
+            // pass had already walked the tree.
+            st.lock().unwrap().resync_pending = true;
+            eprintln!("[rag] files changed this turn — sync queued behind the running index pass");
+        } else {
+            eprintln!("[rag] files changed this turn — syncing the index");
+            spawn_bulk_index(st, false, false);
+        }
+    }
     if completed {
         send_sse(stream, &serde_json::json!({
             "done": true,

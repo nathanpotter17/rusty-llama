@@ -229,6 +229,7 @@ impl FsTools {
     }
 
     fn edit_file(&self, args: &serde_json::Value, root: &Path) -> ToolResult {
+        fn to_crlf(s: &str) -> String { s.replace("\r\n", "\n").replace('\n', "\r\n") }
         let raw = match arg_str(args, &["file_path", "path"]) {
             Some(s) => s,
             None => {
@@ -267,6 +268,24 @@ impl FsTools {
         let content = match std::fs::read_to_string(&path) {
             Ok(c) => c,
             Err(e) => return ToolResult::err(format!("error: {e}")),
+        };
+        // Models write "\n" line breaks and never see a file's "\r", so a
+        // multi-line old_string can never match a CRLF file as written: every
+        // multi-line edit in a Windows-authored repo failed. Use the file's
+        // line endings, unless the text as written matches (mixed files).
+        let crlf_old;
+        let crlf_new;
+        let (old, new) = if content.contains("\r\n") && old.contains('\n')
+            && !content.contains(old)
+        {
+            crlf_old = to_crlf(old);
+            crlf_new = to_crlf(new);
+            (crlf_old.as_str(), crlf_new.as_str())
+        } else if content.contains("\r\n") && new.contains('\n') && !new.contains('\r') {
+            crlf_new = to_crlf(new);
+            (old, crlf_new.as_str())
+        } else {
+            (old, new)
         };
         let hits = content.matches(old).count();
         if hits == 0 {
@@ -1374,6 +1393,27 @@ mod tests {
         );
         assert!(!again.ok);
         assert!(again.output.contains("edit_file"), "{}", again.output);
+    }
+
+    #[test]
+    fn edit_file_matches_multiline_text_in_crlf_files() {
+        let ws = Ws::new("crlf");
+        let fs = FsTools::new();
+        let f = ws.root().join("rhi.h");
+        std::fs::write(&f, "// ---- frame ----\r\n// Acquires the next image.\r\nTex acquire_backbuffer();\r\nint x;\r\n").unwrap();
+        let r = fs.execute("edit_file", &json!({
+            "file_path": "rhi.h",
+            "old_string": "// Acquires the next image.\nTex acquire_backbuffer();",
+            "new_string": "// Acquires the next image.\nTex acquire_backbuffer_image();",
+        }), ws.root());
+        assert!(r.ok, "{}", r.output);
+        assert_eq!(std::fs::read_to_string(&f).unwrap(),
+            "// ---- frame ----\r\n// Acquires the next image.\r\nTex acquire_backbuffer_image();\r\nint x;\r\n");
+        // A one-line old_string that inserts lines keeps the file CRLF too.
+        let r = fs.execute("edit_file",
+            &json!({"file_path": "rhi.h", "old_string": "int x;", "new_string": "int x;\nint y;"}), ws.root());
+        assert!(r.ok, "{}", r.output);
+        assert!(std::fs::read_to_string(&f).unwrap().ends_with("int x;\r\nint y;\r\n"));
     }
 
     #[test]

@@ -1118,6 +1118,14 @@
           tokenCount++;
           scheduleLive();
         }
+        // The server withdrew the streamed draft (a grounding or tool-claim
+        // check failed); the checked answer streams next in its place.
+        if (data.retract) {
+          assistantText = '';
+          liveText = '';
+          liveReasoning = '';
+          scheduleLive();
+        }
         if (data.token) {
           assistantText += data.token;
           liveText = assistantText;
