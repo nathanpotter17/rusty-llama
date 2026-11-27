@@ -3632,35 +3632,51 @@ fn spawn_bulk_index(st: &Shared, full: bool, use_gpu: bool) {
         let walked = workspace_walk(rootp);
         if walked.is_empty() { return fail("no indexable files found".into()); }
 
-        // Free the card, then bring the embedder up on it.
+        // Find the work first: a run with nothing changed must not unload
+        // the chat model just to swap the embedder onto the card and back.
+        let mut skipped = 0usize;
+        let mut unchanged = 0usize;
+        let mut pending: Vec<(&String, String, String)> = Vec::new();
+        {
+            let rag = &bg.lock().unwrap().rag;
+            for rel in &walked {
+                let Ok(content) = fs::read_to_string(rootp.join(rel)) else { skipped += 1; continue };
+                if content.trim().is_empty() { skipped += 1; continue; }
+                let abs = rootp.join(rel).to_string_lossy().to_string();
+                if rag_is_current(rag, &abs, &content) { unchanged += 1; continue; }
+                pending.push((rel, abs, content));
+            }
+        }
+        let use_gpu = use_gpu && !pending.is_empty();
+
+        // Free the card, then bring the embedder up on it. The flag goes up
+        // with the unload, so no chat or model load slips into the gap.
         let restore_model = if use_gpu && !active_model.is_empty() {
             set("embedding", "unloading the model to free VRAM for the GPU embedder…".into(),
-                0, walked.len(), 0, 0, true);
-            { let mut s = bg.lock().unwrap(); s.llama.stop(); s.cfg.active_model.clear(); }
+                0, pending.len(), 0, skipped, true);
+            {
+                let mut s = bg.lock().unwrap();
+                s.gpu_index = true;
+                s.llama.stop();
+                s.cfg.active_model.clear();
+            }
             std::thread::sleep(Duration::from_secs(2));
             Some(active_model)
         } else { None };
         if use_gpu {
             let mut s = bg.lock().unwrap();
+            s.gpu_index = true;
             s.embed.stop();
             s.cfg.embed.gpu_layers = 99;
         }
 
         let mut chunks_total = 0usize;
-        let mut skipped = 0usize;
-        let mut unchanged = 0usize;
         // One file per call: progress stays per-file, and a file that fails to
         // read or embed costs only itself. The graph is built once at the end.
         bg.lock().unwrap().rag.defer_graph = true;
-        for (i, rel) in walked.iter().enumerate() {
-            set("embedding", format!("{rel}"), i, walked.len(), chunks_total, skipped, true);
-            let Ok(content) = fs::read_to_string(rootp.join(rel)) else { skipped += 1; continue };
-            if content.trim().is_empty() { skipped += 1; continue; }
-            let abs = rootp.join(rel).to_string_lossy().to_string();
-            if rag_is_current(&bg.lock().unwrap().rag, &abs, &content) {
-                unchanged += 1;
-                continue;
-            }
+        let n_pending = pending.len();
+        for (i, (rel, abs, content)) in pending.into_iter().enumerate() {
+            set("embedding", format!("{rel}"), i, n_pending, chunks_total, skipped, true);
             let lang = ext_lang(rel);
             let entry = FileEntry { name: abs, content, language: lang.to_string() };
             match index_files(&bg, std::slice::from_ref(&entry), lang_domain(lang)) {
@@ -3685,6 +3701,7 @@ fn spawn_bulk_index(st: &Shared, full: bool, use_gpu: bool) {
                 let mut s = bg.lock().unwrap();
                 s.embed.stop();
                 s.cfg.embed.gpu_layers = s.cfg.preset.embed_ngl;
+                s.gpu_index = false;   // the restore below is the one load allowed through
             }
             std::thread::sleep(Duration::from_secs(1));
             // Back on the CPU where it belongs between bulk runs — and left
@@ -4552,6 +4569,10 @@ struct State {
     /// Progress of a bulk workspace index, polled by the UI. Present only
     /// while one is running or immediately after it finished.
     bulk: Option<BulkStatus>,
+    /// True while a bulk index has the card: the chat model is unloaded and
+    /// the embedder runs on the GPU. The two never share VRAM, so chat and
+    /// model loads are refused until the index restores the model.
+    gpu_index: bool,
     /// Free VRAM sampled just before the current model was spawned, with the
     /// launch it was spawned for: (model, ngl, ctx, free_before_mib).
     /// Consumed once the server reports ready.
@@ -4959,6 +4980,7 @@ fn main() {
         vram_cache: boot_vram_cache,
         vram_probe: boot_probe,
         bulk: None,
+        gpu_index: false,
         files: std::collections::HashMap::new(),
         cfg, models, llama, embed, rag,
         tools: tool_runtime,
@@ -5244,7 +5266,14 @@ fn handle_status(st: &Shared) -> serde_json::Value {
     })
 }
 
+/// Why chat and model loads are refused during a GPU index.
+const GPU_INDEX_BUSY: &str = "Indexing the workspace on the GPU: the chat model is unloaded \
+    because it and the GPU embedder don't both fit in VRAM. Chat resumes when indexing finishes.";
+
 fn handle_load(st: &Shared, body: &str) -> serde_json::Value {
+    if st.lock().unwrap().gpu_index {
+        return serde_json::json!({"error": GPU_INDEX_BUSY});
+    }
     let req: LoadReq = match serde_json::from_str(body) {
         Ok(r) => r,
         Err(e) => return serde_json::json!({"error": e.to_string()}),
@@ -5591,6 +5620,8 @@ fn index_files(st: &Shared, files: &[FileEntry], domain: &str) -> Result<(usize,
             .collect()
     };
     if chunks.is_empty() {
+        // Remember it, or every bulk pass would find this file "changed".
+        rag_hash_record(files.iter().map(|f| (f.name.clone(), empty_hash(&f.content))));
         return Err("no chunks produced from files".into());
     }
 
@@ -5722,10 +5753,16 @@ fn capped_hash(content: &str, cap: usize) -> u64 {
     hash_str(&format!("{content}\0max_chunks_per_file={cap}"))
 }
 
+/// Hash recorded for a file the chunker found nothing in.
+fn empty_hash(content: &str) -> u64 {
+    hash_str(&format!("{content}\0no chunks"))
+}
+
 /// Indexed, and indexed from exactly this content: fully, or as far as the
-/// current per-file cap allows.
+/// current per-file cap allows, or known to produce no chunks.
 fn rag_is_current(rag: &RagStore, file: &str, content: &str) -> bool {
     let Some(&stored) = rag_hashes().lock().unwrap().get(file) else { return false };
+    if stored == empty_hash(content) { return true; }
     (stored == hash_str(content) || stored == capped_hash(content, rag.cfg.max_chunks_per_file))
         && rag.chunks.iter().any(|c| c.file == file)
 }
@@ -5966,6 +6003,11 @@ fn handle_chat(stream: &mut TcpStream, st: &Shared, body: &str) {
 
     let cfg = {
         let s = st.lock().unwrap();
+        if s.gpu_index {
+            drop(s);
+            send_sse_error(stream, GPU_INDEX_BUSY);
+            return;
+        }
         if !s.cfg.has_model() || !s.llama.is_ready() {
             let msg = if !s.cfg.has_model() { "No model loaded" } else { "Model not ready" };
             drop(s);
